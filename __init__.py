@@ -1,0 +1,708 @@
+"""ComfyUI-GPU-Offload: the part of a model that does not fit the card ComfyUI runs on, kept on your other cards'
+memory instead of system RAM.
+
+When a model does not fit its card, ComfyUI keeps the weights it could not place there in pinned system RAM and
+copies each one into the card when its layer runs. This package makes those copies come from another card instead:
+it replaces comfy.pinned_memory.pin_memory (where the copies are kept) and comfy.model_management.cast_to_gathered
+(how they are copied), and, with ComfyUI's legacy loader, ModelPatcher.pin_weight_to_device. ComfyUI still sees and
+runs on one card; every model and node that loads through ComfyUI's model manager uses it. It adds no nodes.
+
+Settings (environment variables, read once when ComfyUI starts):
+  GPU_OFFLOAD=0                off
+  GPU_OFFLOAD_DEVICES=1,2      the cards to use, as ComfyUI numbers them; default every card except the one ComfyUI
+                               runs on, fastest first (each is timed the first time a model does not fit)
+  GPU_OFFLOAD_RESERVE_MB=1024  memory left free on each of those cards
+  GPU_OFFLOAD_REFILLS=0        do not keep copies of the weights that do fit (see README, "Model switches")
+  GPU_OFFLOAD_AMD=<folder>     also use an AMD Radeon card beside an NVIDIA one, through VRAMShare's park library
+                               (the folder of vramshare_park.py and libvramshare_park.so; VRAMShare's AMD guide first)
+  GPU_OFFLOAD_AMD_PUSH=0       the NVIDIA card reads the Radeon instead of the Radeon writing (slower across a chipset)
+  GPU_OFFLOAD_SUBSETS=...      advanced: which of ComfyUI's pin kinds go to the other cards (default
+                               weights,weights-fast)
+GET /gpu-offload/stats on ComfyUI's server shows what is where; POST /gpu-offload/free drops it all.
+"""
+import ctypes
+import glob
+import inspect
+import logging
+import os
+import sys
+import threading
+import time
+import weakref
+
+import torch
+
+__version__ = "0.2.0"
+
+log = logging.getLogger("ComfyUI-GPU-Offload")
+
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}
+
+DEFAULT_SUBSETS = ("weights", "weights-fast")
+TAG = "_gpu_offload"            # attribute on a buffer kept on another card: the card it is on (AMD for the Radeon)
+AMD = "amd"                   # the Radeon held through VRAMShare's park library, in the list of cards
+FILL_TAG = "_gpu_offload_fill"  # attribute on a model weight: its cached copy on another card
+
+
+def _env_list(name):
+    value = os.environ.get(name, "").strip()
+    return [x.strip() for x in value.split(",") if x.strip()] if value else None
+
+
+class _MemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _MemAccessDesc(ctypes.Structure):
+    _fields_ = [("location", _MemLocation), ("flags", ctypes.c_int)]
+
+
+class Runtime:
+    """The few CUDA (or HIP) runtime calls PyTorch does not expose: a copy between two cards on a given stream, and
+    letting one card read another card's memory. The library is the one PyTorch already loaded."""
+
+    def __init__(self):
+        hip = getattr(torch.version, "hip", None) is not None
+        torch.cuda.init()
+        key = "amdhip64" if hip else "cudart"
+        path = None
+        with open("/proc/self/maps") as f:
+            for line in f:
+                if key in line and ".so" in line:
+                    path = line.split()[-1]
+                    break
+        self.lib = ctypes.CDLL(path or ("libamdhip64.so" if hip else "libcudart.so"))
+        p = "hip" if hip else "cuda"
+        f = lambda name: getattr(self.lib, p + name)
+        self.memcpy_async = f("MemcpyAsync")
+        self.memcpy_async.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
+        self.get_mem_pool = f("DeviceGetMemPool")
+        self.get_mem_pool.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+        self.pool_set_access = f("MemPoolSetAccess")
+        self.pool_set_access.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MemAccessDesc), ctypes.c_size_t]
+        self.enable_peer = f("DeviceEnablePeerAccess")
+        self.enable_peer.argtypes = [ctypes.c_int, ctypes.c_uint]
+        self.get_last_error = f("GetLastError")
+        self.error_string = f("GetErrorString")
+        self.error_string.restype = ctypes.c_char_p
+
+    def err(self, code):
+        return self.error_string(code).decode()
+
+    def grant(self, owner, reader):
+        """Let card `reader` read memory PyTorch allocates on card `owner`. Returns '' or the reason it could not."""
+        if not torch.cuda.can_device_access_peer(reader, owner):
+            return "no direct path between these cards"
+        if torch.cuda.get_allocator_backend() == "cudaMallocAsync":
+            pool = ctypes.c_void_p()
+            e = self.get_mem_pool(ctypes.byref(pool), owner)
+            if e == 0:
+                desc = _MemAccessDesc(_MemLocation(1, reader), 3)   # a device location, read-write
+                e = self.pool_set_access(pool, ctypes.byref(desc), 1)
+        else:
+            with torch.cuda.device(reader):
+                e = self.enable_peer(owner, 0)
+            if e == 704:                                             # already enabled
+                e = 0
+        if e:
+            self.get_last_error()
+            return self.err(e)
+        return ""
+
+    def copy(self, dst, src, nbytes, stream):
+        """dst <- src, raw bytes, on `stream` (a stream of the working card): its copy engine pulls from or pushes to
+        the other card, in order with ComfyUI's own work on that stream."""
+        dev = stream.device if stream is not None else dst.device
+        with torch.cuda.device(dev):
+            handle = stream.cuda_stream if stream is not None else torch.cuda.current_stream(dev).cuda_stream
+            e = self.memcpy_async(dst.data_ptr(), src.data_ptr(), nbytes, 4, handle)   # 4: direction from pointers
+        if e:
+            self.get_last_error()
+            raise RuntimeError("ComfyUI-GPU-Offload: copy %s -> %s failed: %s" % (src.device, dst.device, self.err(e)))
+
+
+class GPUOffload:
+    def __init__(self):
+        import comfy.model_management as mm
+        import comfy.memory_management as mem
+        import comfy.pinned_memory as pm
+        self.mm, self.mem, self.pm = mm, mem, pm
+        self.orig_pin_memory = pm.pin_memory
+        self.orig_cast_to_gathered = mm.cast_to_gathered
+        self.rt = Runtime()
+        self.work = None
+        self.reserve = int(float(os.environ.get("GPU_OFFLOAD_RESERVE_MB", "1024")) * 2**20)
+        self.subsets = set(_env_list("GPU_OFFLOAD_SUBSETS") or DEFAULT_SUBSETS)
+        self.refills_on = os.environ.get("GPU_OFFLOAD_REFILLS", "1") != "0"
+        self.requested = _env_list("GPU_OFFLOAD_DEVICES")
+        self.lock = threading.RLock()
+        self.devices = None          # decided the first time a model does not fit: [(torch.device, GB/s)], fastest first
+        self.ram_gbps = None
+        self.entries = []            # [weakref(module), subset, nbytes, device]: buffers on other cards, oldest first
+        self.kept = {}               # str(device) -> bytes of those buffers
+        self.fills = []              # [weakref(weight), nbytes, device]: cached refills, oldest first
+        self.filled = {}             # str(device) -> bytes of cached refills
+        self.paths = {}              # copy path -> [calls, bytes]: where the copies into the card came from
+        self.pokes = {}              # device index -> [tensor, last poke time]
+        self.amd_dir = os.environ.get("GPU_OFFLOAD_AMD", "").strip()
+        self.amd_push_wanted = os.environ.get("GPU_OFFLOAD_AMD_PUSH", "1") != "0"
+        self.park = None             # vramshare_park.Park when an AMD card is used
+        self.amd_sysfs = None        # its /sys/class/drm/cardN/device
+        self.counts = {"kept": 0, "to_ram": 0, "dropped": 0, "skipped_writable": 0, "pokes": 0,
+                       "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0}
+
+    # ---- which cards, how fast ------------------------------------------------------------------------------
+    def _copy_gbps(self, src, dst_dev, n=6):
+        """GB/s of the copy ComfyUI will make into the working card, on one of its streams: a buffer on another
+        card with Runtime.copy, pinned RAM with PyTorch's copy (as ComfyUI does). Also checks the bytes."""
+        dst = torch.empty_like(src, device=dst_dev)
+        s = torch.cuda.Stream(device=dst_dev)
+
+        def once():
+            if src.is_cuda:
+                self.rt.copy(dst, src, src.numel(), s)
+            else:
+                with torch.cuda.stream(s):
+                    dst.copy_(src, non_blocking=True)
+        for _ in range(3):
+            once()
+        s.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(n):
+            once()
+        s.synchronize()
+        ok = bool(torch.equal(dst[:4096].cpu(), src[:4096].cpu()))
+        return n * src.numel() / (time.perf_counter() - t0) / 1e9, ok
+
+    def _decide_devices(self):
+        work = self.mm.get_torch_device()
+        self.work = work
+        if work.type != "cuda":
+            log.warning("ComfyUI-GPU-Offload: ComfyUI runs on %s; nothing to do", work)
+            return []
+        count = torch.cuda.device_count()
+        if self.requested is not None:
+            cands = [torch.device("cuda", int(i)) for i in self.requested]
+        else:
+            cands = [torch.device("cuda", i) for i in range(count)]
+        cands = [d for d in cands if d.index != work.index and d.index < count]
+        size = 64 * 2**20
+        try:
+            host = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+            self.ram_gbps, _ = self._copy_gbps(host, work)
+            del host
+        except Exception as e:
+            log.warning("ComfyUI-GPU-Offload: pinned RAM copy test failed: %s", e)
+        out = []
+        for d in cands:
+            why = self.rt.grant(d.index, work.index)
+            if why:
+                log.info("ComfyUI-GPU-Offload: %s: %s; its copies go through system RAM", d, why)
+            try:
+                src = torch.randint(0, 255, (size,), dtype=torch.uint8, device=d)
+                gbps, ok = self._copy_gbps(src, work)
+                del src
+            except Exception as e:
+                log.warning("ComfyUI-GPU-Offload: %s left out (%s)", d, e)
+                continue
+            if not ok:
+                log.warning("ComfyUI-GPU-Offload: %s left out: its test copy came out wrong", d)
+                continue
+            self.pokes[d.index] = [torch.zeros(1, device=d), 0.0]
+            out.append((d, gbps))
+        if self.amd_dir:
+            amd = self._setup_amd(work)
+            if amd is not None:
+                out.append((AMD, amd))
+        out.sort(key=lambda x: -x[1])
+        for d, gbps in out:
+            note = ""
+            if self.ram_gbps and gbps < 0.8 * self.ram_gbps:
+                note = (" (slower than system RAM; it still helps when RAM is too small for the model, see the "
+                        "README)")
+            log.info("ComfyUI-GPU-Offload: %s %s -> %s at %.1f GB/s, system RAM %.1f GB/s%s",
+                     d, self._name(d), work, gbps, self.ram_gbps or 0, note)
+        if not out:
+            log.warning("ComfyUI-GPU-Offload: no other card to use; ComfyUI keeps using system RAM")
+        return out
+
+    def _name(self, d):
+        if d == AMD:
+            return self.park.card + (" (it writes into the working card)" if self.park.push else "")
+        return torch.cuda.get_device_name(d)
+
+    def _setup_amd(self, work):
+        """An AMD card through VRAMShare's park library: its memory appears as memory of the working card."""
+        try:
+            if os.path.isdir(self.amd_dir) and self.amd_dir not in sys.path:
+                sys.path.insert(0, self.amd_dir)
+            from vramshare_park import Park
+            self.park = Park(work)
+        except Exception as e:
+            log.warning("ComfyUI-GPU-Offload: the AMD card is not used (%s)", e)
+            return None
+        if self.amd_push_wanted:
+            try:
+                self.park.enable_push()
+            except Exception as e:
+                log.info("ComfyUI-GPU-Offload: the working card reads the AMD card (no push: %s)", e)
+        for dev in glob.glob("/sys/class/drm/card*/device"):
+            try:
+                if open(dev + "/vendor").read().strip() == "0x1002" and os.path.exists(dev + "/mem_info_vram_total"):
+                    self.amd_sysfs = dev
+                    break
+            except OSError:
+                pass
+        try:
+            size = 64 * 2**20
+            src = self.park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
+            setattr(src, TAG, AMD)
+            pattern = torch.randint(0, 255, (size,), dtype=torch.uint8, device=work)
+            src.copy_(pattern)
+            torch.cuda.synchronize(work)
+            dst = torch.empty(size, dtype=torch.uint8, device=work)
+            s = torch.cuda.Stream(device=work)
+            if self.park.push:
+                # enable_push() succeeds even where the AMD card cannot write into the NVIDIA card (NVIDIA's own
+                # nvidia-drm): only the first copy shows it. Then the working card reads the AMD card instead.
+                try:
+                    self._amd_copy(dst, src, size, s)
+                    s.synchronize()
+                except Exception as e:
+                    self.park.push = False
+                    log.info("ComfyUI-GPU-Offload: the working card reads the AMD card (it cannot write: %s)", e)
+            for _ in range(3):
+                self._amd_copy(dst, src, size, s)
+            s.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(6):
+                self._amd_copy(dst, src, size, s)
+            s.synchronize()
+            gbps = 6 * size / (time.perf_counter() - t0) / 1e9
+            if not torch.equal(dst, pattern):
+                log.warning("ComfyUI-GPU-Offload: the AMD card is not used: its test copy came out wrong")
+                return None
+        except Exception as e:
+            log.warning("ComfyUI-GPU-Offload: the AMD card is not used (%s)", e)
+            return None
+        return gbps
+
+    def _amd_copy(self, dst, src, nbytes, stream):
+        if self.park.push:
+            self.park.fetch([dst[:nbytes]], [src[:nbytes]], stream)   # the AMD card writes, then a copy on `stream`
+        else:
+            self.rt.copy(dst, src, nbytes, stream)                     # the working card reads the AMD card
+
+    @staticmethod
+    def pause():
+        """ComfyUI records each step's allocations on the working card and replays them; an allocation made by this
+        package inside that recording breaks it, so the package allocates with the recording paused."""
+        try:
+            import comfy.model_prefetch
+            return comfy.model_prefetch.pause_malloc_graph()
+        except Exception:
+            import contextlib
+            return contextlib.nullcontext()
+
+    # ---- room on the other cards ----------------------------------------------------------------------------
+    def _free_bytes(self, d):
+        if d == AMD:
+            try:
+                total = int(open(self.amd_sysfs + "/mem_info_vram_total").read())
+                used = int(open(self.amd_sysfs + "/mem_info_vram_used").read())
+                return total - used
+            except Exception:
+                return 0
+        free, _ = torch.cuda.mem_get_info(d)
+        return free + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d)
+
+    def _busy_devices(self):
+        busy = set()
+        for lm in getattr(self.mm, "current_loaded_models", []):
+            dev = getattr(lm, "device", None)
+            if isinstance(dev, torch.device) and dev.type == "cuda":
+                busy.add(dev.index)
+        return busy
+
+    def _pick(self, size, slowest_first=False, amd=True):
+        busy = self._busy_devices()
+        for d, _ in (reversed(self.devices) if slowest_first else self.devices):
+            if d == AMD and not amd:
+                continue
+            if d != AMD and d.index in busy:
+                continue
+            if self._free_bytes(d) - size >= self.reserve:
+                return d
+        return None
+
+    def _pick_for_pin(self, size):
+        """A pin is copied in at every step: the fastest card, making room there by dropping cached refills (used
+        once per model switch) before going to a slower card."""
+        busy = self._busy_devices()
+        for d, _ in self.devices:
+            if d != AMD and d.index in busy:
+                continue
+            short = size + self.reserve - self._free_bytes(d)
+            if short <= 0:
+                return d
+            if d != AMD and self._drop_fills(short, device=d) > 0 and self._free_bytes(d) - size >= self.reserve:
+                return d
+        return None
+
+    def _drop_inactive(self, size, requester_state):
+        """Free buffers of models the running prompt does not use (ComfyUI's prompt_refs), oldest first; never the
+        requesting model's own."""
+        freed, keep = 0, []
+        for e in self.entries:
+            module = e[0]()
+            if module is None:
+                self.kept[str(e[3])] -= e[2]
+                continue
+            st = getattr(module, "_pin_state", None) or {}
+            if freed < size and e[3] != AMD and st is not requester_state and st.get("prompt_refs", 0) == 0:
+                self._drop(module, e)
+                freed += e[2]
+                continue
+            keep.append(e)
+        self.entries = keep
+        if freed:
+            self.mm.sync_all_offload_streams()
+            log.info("ComfyUI-GPU-Offload: freed %.2f GB of models not in use", freed / 1e9)
+        return freed
+
+    def _drop_fills(self, size, device=None):
+        """Cached refills give way to pins: a pin is used at every step, a refill only when a model comes back."""
+        freed, keep = 0, []
+        for f in self.fills:
+            w = f[0]()
+            if w is None:
+                self.filled[str(f[2])] -= f[1]
+                continue
+            if freed < size and (device is None or f[2] == device):
+                if getattr(w, FILL_TAG, None) is not None:
+                    delattr(w, FILL_TAG)
+                self.filled[str(f[2])] -= f[1]
+                freed += f[1]
+                self.counts["refills_dropped"] += 1
+                continue
+            keep.append(f)
+        self.fills = keep
+        if freed:
+            self.mm.sync_all_offload_streams()
+        return freed
+
+    def _drop(self, module, e):
+        mp = module.__dict__.get("_pins", {}).get(e[1])
+        if mp is not None and mp.get("gpu_offload"):
+            mp.pop("pin", None)
+            mp.pop("gpu_offload", None)
+            mp["registered"] = False
+        self.kept[str(e[3])] -= e[2]
+        self.counts["dropped"] += 1
+
+    # ---- replaces comfy.pinned_memory.pin_memory ------------------------------------------------------------
+    def pin_memory(self, module, subset="weights", size=None):
+        if subset not in self.subsets:
+            return self.orig_pin_memory(module, subset=subset, size=size)
+        pin_state = getattr(module, "_pin_state", None)
+        if pin_state is None or pin_state.get("writable") or "WritableWeight" in type(module).__name__:
+            self.counts["skipped_writable"] += 1
+            return self.orig_pin_memory(module, subset=subset, size=size)
+        if self.pm.get_pin(module, subset) is not None:
+            return None
+        if size is None:
+            size = self.mem.vram_aligned_size([module.weight, module.bias])
+        if size == 0:
+            return None
+        with self.lock, self.pause():
+            if self.devices is None:
+                self.devices = self._decide_devices()
+            if not self.devices:
+                return self.orig_pin_memory(module, subset=subset, size=size)
+            d = self._pick_for_pin(size)
+            if d is None and self._drop_inactive(size, pin_state) > 0:
+                d = self._pick_for_pin(size)
+            if d is None:
+                self.counts["to_ram"] += 1
+                if self.counts["to_ram"] == 1:
+                    log.info("ComfyUI-GPU-Offload: the other cards are full; the rest goes to system RAM as usual")
+                return self.orig_pin_memory(module, subset=subset, size=size)
+            try:
+                if d == AMD:
+                    pin = self.park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
+                else:
+                    pin = torch.empty(size, dtype=torch.uint8, device=d)
+            except torch.OutOfMemoryError:
+                self.counts["to_ram"] += 1
+                return self.orig_pin_memory(module, subset=subset, size=size)
+            setattr(pin, TAG, d)
+            mp = module.__dict__.setdefault("_pins", {}).setdefault(subset, {})
+            mp["pin"] = pin
+            mp["registered"] = True      # comfy.pinned_memory.get_pin hands it out as it is
+            mp["gpu_offload"] = True
+            self.entries.append([weakref.ref(module), subset, size, d])
+            self.kept[str(d)] = self.kept.get(str(d), 0) + size
+            self.counts["kept"] += 1
+            return True
+
+    def poke(self, d):
+        """The other card only serves reads by the working card's copy engine, which does not count as work: about
+        18 s after its last own work its CUDA context lets it drop to a low power state with a PCIe Gen1 link, and
+        the copies run at an eighth of their speed. A one-element kernel on it at most once a second while copies
+        flow keeps it awake; nothing runs while ComfyUI is idle."""
+        p = self.pokes.get(d.index) if d != AMD else None
+        if p is None:
+            return
+        now = time.monotonic()
+        if now - p[1] < 1.0:
+            return
+        p[1] = now
+        with torch.cuda.device(d):
+            p[0].add_(1)
+        self.counts["pokes"] += 1
+
+    # ---- replaces comfy.model_management.cast_to_gathered ---------------------------------------------------
+    @staticmethod
+    def _nbytes(t):
+        return t.numel() * t.element_size()
+
+    def _count(self, path, nbytes):
+        c = self.paths.setdefault(path, [0, 0])
+        c[0] += 1
+        c[1] += int(nbytes)
+
+    def _tensors_bytes(self, tensors):
+        try:
+            return self.mem.vram_aligned_size([t for t in tensors if t is None or torch.is_tensor(t)])
+        except Exception:
+            return 0
+
+    def cast_to_gathered(self, tensors, r, non_blocking=False, stream=None, r2=None):
+        # Every step: a buffer on another card into the working card, pulled on ComfyUI's offload stream.
+        if r is not None and r2 is None and len(tensors) == 1 and getattr(tensors[0], TAG, None) is not None:
+            src = tensors[0]
+            n = self._nbytes(src)
+            if self._nbytes(r) < n:
+                raise ValueError("ComfyUI-GPU-Offload: destination %d bytes, weight %d" % (self._nbytes(r), n))
+            d = getattr(src, TAG)
+            if d == AMD:
+                self._amd_copy(r, src, n, stream)
+                self._count("pin on the AMD card", n)
+                return
+            self.poke(d)
+            self.rt.copy(r, src, n, stream)
+            self._count("pin on another card", n)
+            return
+        # First use: ComfyUI fills the working card's buffer r2 its own way (as for a weight without a pin), then
+        # the working card copies r2 into the buffer r on the other card, both on the same stream, in order.
+        # (Filling r first does not work: comfy-aimdo's file reader puts its upload on the null stream of the
+        # thread's current card, which no wait on the other card covers.)
+        if r is not None and getattr(r, TAG, None) is not None:
+            if r2 is None:
+                with self.pause():
+                    self.orig_cast_to_gathered(tensors, r, non_blocking=False, stream=None, r2=None)
+                    for i in range(torch.cuda.device_count()):
+                        torch.cuda.synchronize(i)
+                return
+            self.orig_cast_to_gathered(tensors, r2, non_blocking=non_blocking, stream=stream, r2=None)
+            n = min(self._nbytes(r), self._nbytes(r2))
+            self.rt.copy(r, r2, n, stream)
+            self._count("first fill of a pin on another card (file)", n)
+            return
+        # A weight that fits the card, (re)filled from its model file: in ComfyUI's fast-disk mode these are never
+        # pinned, so each time a model comes back onto the card (another model had it, e.g. a text encoder) they
+        # are read from disk again. Keep a copy on another card and refill from there.
+        if r is None and r2 is not None and self.refills_on and self.devices and tensors and tensors[0] is not None:
+            if self._refill(tensors, r2, non_blocking, stream):
+                return
+        if r is None:
+            path = "file -> card (no pin)"
+        elif r.device.type == "cpu":
+            path = "RAM pin -> card" if r2 is None else "file -> RAM pin -> card"
+        else:
+            path = "other (%s, r2 %s)" % (r.device.type, None if r2 is None else r2.device.type)
+        self._count(path, self._tensors_bytes(tensors))
+        return self.orig_cast_to_gathered(tensors, r, non_blocking=non_blocking, stream=stream, r2=r2)
+
+    @staticmethod
+    def _model_file_backed(tensors):
+        """True when every tensor maps a read-only model file (not one of ComfyUI's writable buffers)."""
+        for t in tensors:
+            if t is None:
+                continue
+            if not torch.is_tensor(t):
+                return False
+            # A quantized weight: only its codes come from the file; its scales are made at load and copied from
+            # memory into the same buffer, which is what gets cached.
+            x = t._qdata if "QuantizedTensor" in type(t).__name__ else t
+            if not torch.is_tensor(x) or getattr(x.untyped_storage(), "_comfy_tensor_mmap_refs", None) is None:
+                return False
+        return True
+
+    def _refill(self, tensors, r2, non_blocking, stream):
+        key = tensors[0]
+        fill = getattr(key, FILL_TAG, None)
+        if fill is not None:
+            n = fill.numel()
+            if self._nbytes(r2) < n:
+                return False
+            self.poke(getattr(fill, TAG))
+            self.rt.copy(r2, fill, n, stream)
+            self.counts["refill_hits"] += 1
+            self._count("cached refill", n)
+            return True
+        if not self._model_file_backed(tensors):
+            return False
+        n = min(self._nbytes(r2), self.mem.vram_aligned_size(list(tensors)))
+        self._count("refill from file", n)
+        self.orig_cast_to_gathered(tensors, None, non_blocking=non_blocking, stream=stream, r2=r2)
+        with self.lock, self.pause():
+            d = self._pick(n, slowest_first=True, amd=False)  # the fastest card's room for pins; none on the AMD card
+            if d is None:
+                return True                       # no room: this refill stays a disk read, as without this package
+            try:
+                fill = torch.empty(n, dtype=torch.uint8, device=d)
+            except torch.OutOfMemoryError:
+                return True
+            setattr(fill, TAG, d)
+            self.rt.copy(fill, r2, n, stream)     # after ComfyUI's own fill of r2, on the same stream
+            setattr(key, FILL_TAG, fill)
+            self.fills.append([weakref.ref(key), n, d])
+            self.filled[str(d)] = self.filled.get(str(d), 0) + n
+            self.counts["refills_cached"] += 1
+        return True
+
+    # ---- ComfyUI's legacy loader (--disable-dynamic-vram, or AMD cards with ROCm before 7.14) ---------------
+    def legacy_pin_weight(self, patcher, key):
+        """The legacy loader keeps a weight that does not fit as a CPU parameter, pinned in place, and copies it to
+        the card at every forward pass. Moved to another card, that copy goes card to card; PyTorch runs it on the
+        other card's stream, which also keeps that card awake. Returns True when moved."""
+        import comfy.model_patcher
+        import comfy.utils
+        weight, _, _ = comfy.model_patcher.get_key_weight(patcher.model, key)
+        if weight is None or weight.device.type != "cpu" or "QuantizedTensor" in type(weight).__name__:
+            return False
+        size = weight.numel() * weight.element_size()
+        with self.lock:
+            if self.devices is None:
+                self.devices = self._decide_devices()
+            if not self.devices:
+                return False
+            d = self._pick(size, amd=False)
+            if d is None:
+                self.counts["to_ram"] += 1
+                return False
+            try:
+                moved = torch.nn.Parameter(weight.data.to(d), requires_grad=False)
+            except torch.OutOfMemoryError:
+                self.counts["to_ram"] += 1
+                return False
+            comfy.utils.set_attr_param(patcher.model, key, moved)
+            self.kept[str(d)] = self.kept.get(str(d), 0) + size
+            self.counts["kept"] += 1
+            return True
+
+    def stats(self):
+        with self.lock:
+            return {
+                "version": __version__,
+                "cards": [{"device": str(d), "name": self._name(d), "gbps": round(g, 2)}
+                          for d, g in (self.devices or [])],
+                "system_ram_gbps": round(self.ram_gbps, 2) if self.ram_gbps else None,
+                "pins_gb": {k: round(v / 1e9, 3) for k, v in self.kept.items()},
+                "refills_gb": {k: round(v / 1e9, 3) for k, v in self.filled.items()},
+                "copies": {k: {"calls": v[0], "gb": round(v[1] / 1e9, 3)} for k, v in self.paths.items()},
+                "subsets": sorted(self.subsets),
+                **self.counts,
+            }
+
+    def free_all(self):
+        with self.lock:
+            self.mm.sync_all_offload_streams()
+            for e in self.entries:
+                module = e[0]()
+                if module is not None:
+                    self._drop(module, e)
+            self.entries = []
+            self._drop_fills(float("inf"))
+            if self.park is not None:
+                self.park.reset()          # every buffer on the AMD card at once (it has no single free)
+            torch.cuda.empty_cache()
+
+
+INSTANCE = None
+
+# The ComfyUI functions this package replaces, with the parameters it was written for (ComfyUI v0.49.0). If a
+# ComfyUI version changes them, the package steps aside instead of breaking ComfyUI.
+EXPECTED = {
+    ("comfy.pinned_memory", "pin_memory"): ["module", "subset", "size"],
+    ("comfy.model_management", "cast_to_gathered"): ["tensors", "r", "non_blocking", "stream", "r2"],
+}
+
+
+def _signatures_match():
+    import importlib
+    for (mod, name), params in EXPECTED.items():
+        fn = getattr(importlib.import_module(mod), name, None)
+        if fn is None or list(inspect.signature(fn).parameters) != params:
+            return "%s.%s is not what this version expects" % (mod, name)
+    return ""
+
+
+def _install():
+    global INSTANCE
+    if os.environ.get("GPU_OFFLOAD", "1") == "0":
+        log.info("ComfyUI-GPU-Offload: off (GPU_OFFLOAD=0)")
+        return
+    try:
+        import comfy.memory_management
+        import comfy.model_management
+        import comfy.model_patcher
+        import comfy.pinned_memory
+        why = _signatures_match()
+        if why:
+            log.warning("ComfyUI-GPU-Offload %s: %s; doing nothing (please open an issue with your ComfyUI version)",
+                        __version__, why)
+            return
+        amd = bool(os.environ.get("GPU_OFFLOAD_AMD", "").strip())
+        if not torch.cuda.is_available() or torch.cuda.device_count() < (1 if amd else 2):
+            log.info("ComfyUI-GPU-Offload: fewer than two cards; doing nothing")
+            return
+        INSTANCE = GPUOffload()
+    except Exception as e:
+        log.warning("ComfyUI-GPU-Offload: not started (%s); ComfyUI runs as usual", e)
+        INSTANCE = None
+        return
+    if comfy.memory_management.aimdo_enabled:
+        comfy.pinned_memory.pin_memory = INSTANCE.pin_memory
+        comfy.model_management.cast_to_gathered = INSTANCE.cast_to_gathered
+        log.info("ComfyUI-GPU-Offload %s: on; what does not fit the card goes to the other cards, %d MB kept free on "
+                 "each", __version__, INSTANCE.reserve // 2**20)
+    else:
+        orig = comfy.model_patcher.ModelPatcher.pin_weight_to_device
+
+        def pin_weight_to_device(self, key):
+            if INSTANCE.legacy_pin_weight(self, key):
+                return
+            return orig(self, key)
+        comfy.model_patcher.ModelPatcher.pin_weight_to_device = pin_weight_to_device
+        log.info("ComfyUI-GPU-Offload %s: on (ComfyUI's legacy loader); what does not fit the card goes to the other "
+                 "cards, %d MB kept free on each", __version__, INSTANCE.reserve // 2**20)
+    try:
+        from aiohttp import web
+        from server import PromptServer
+
+        @PromptServer.instance.routes.get("/gpu-offload/stats")
+        async def gpu_offload_stats(request):
+            return web.json_response(INSTANCE.stats())
+
+        @PromptServer.instance.routes.post("/gpu-offload/free")
+        async def gpu_offload_free(request):
+            INSTANCE.free_all()
+            return web.json_response(INSTANCE.stats())
+    except Exception as e:      # imported outside ComfyUI's server
+        log.debug("ComfyUI-GPU-Offload: no server routes (%s)", e)
+
+
+_install()
