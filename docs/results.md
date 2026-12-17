@@ -113,7 +113,23 @@ the model file, GNU dd): direct reads 2.6 GB/s with one reader, 3.24 GB/s with f
 0.60 GB/s. ComfyUI alone read at up to 1.8 GB/s. On a faster, unencrypted disk ComfyUI alone would read faster and the
 gains would be smaller.
 
-**RAM first or the Radeon first, with a Radeon as fast as RAM:** RAM first was level or best at 24 GB, 32 GB with a new
+**0.3.1: the Radeon also holds the copies for model switches** (the weights that fit the 3090, which ComfyUI pushes
+off for the text encoder and the VAE and reads back from the model file for every image; this needs VRAMShare's park
+library with single frees). The same rows, the package only, against the ComfyUI-alone rows above:
+
+| | ComfyUI alone | 0.3.0 (RAM first) | 0.3.1 | Disk read per image (0.3.1) |
+|---|---|---|---|---|
+| 24 GB | 11.59 | 12.04 | **11.68** (11.66-11.71): level | 0 |
+| 16 GB | 17.25 | 16.04 | **11.79** (11.75-11.81): 1.46x | 0 |
+| 12 GB | 47.71 (38.96-111.88) | 16.21 | **12.10** (12.09-12.15): 3.9x on the median | 0 |
+| 8 GB (4 images) | 58.66 | 17.04 | **14.06** (13.14-14.15): 4.2x | 0.3 GB |
+| 16 GB, a new prompt each image (4 images) | 52.19 | 49.70 | **24.35** (23.87-24.91): 2.1x | 11.4 GB |
+| 32 GB, a new prompt each image (4 images) | 41.81 | 41.81 | **17.14** (16.53-17.14): 2.4x | 0 |
+
+576 copies kept on the Radeon; at 8 GB one gave way to the weights needed at every step. The first image takes longer
+while the Radeon fills: 68-89 s, 163 s at 12 GB (ComfyUI alone about 60 s). Every image identical (30 compared).
+
+**RAM first or the Radeon first, with a Radeon as fast as RAM (0.3.0):** RAM first was level or best at 24 GB, 32 GB with a new
 prompt each image, 12 GB and 8 GB; the Radeon first was better at 16 GB (13.03 against 16.04 s; 42.94 against 49.70 s
 with a new prompt) and on the slow disk (2.35x; the package puts it first by itself for a model file on a SATA disk or
 a hard disk). RAM first stays the default. Every image identical (62 compared), no driver errors.

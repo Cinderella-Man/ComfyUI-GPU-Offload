@@ -38,7 +38,7 @@ import weakref
 
 import torch
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
@@ -62,8 +62,9 @@ _disks = {}         # st_dev -> the slow disk's name, or None
 
 
 def _weight_file(module):
-    """The model file a module's weight is mapped from, or None (not mapped from a file, or not found)."""
-    w = getattr(module, "weight", None)
+    """The model file a module's weight (or a weight itself) is mapped from, or None (not mapped from a file, or not
+    found)."""
+    w = module if torch.is_tensor(module) else getattr(module, "weight", None)
     x = getattr(w, "_qdata", w) if w is not None and "QuantizedTensor" in type(w).__name__ else w
     if not torch.is_tensor(x) or x.device.type != "cpu":
         return None
@@ -222,7 +223,7 @@ class GPUOffload:
         self.ram_gbps = None
         self.entries = []            # [weakref(module), subset, nbytes, device]: buffers on other cards, oldest first
         self.kept = {}               # str(device) -> bytes of those buffers
-        self.fills = []              # [weakref(weight), nbytes, device]: cached refills, oldest first
+        self.fills = []              # [weakref(weight), nbytes, device, AMD pointer or 0]: cached refills, oldest first
         self.filled = {}             # str(device) -> bytes of cached refills
         self.paths = {}              # copy path -> [calls, bytes]: where the copies into the card came from
         self.pokes = {}              # device index -> [tensor, last poke time]
@@ -394,7 +395,9 @@ class GPUOffload:
             try:
                 total = int(open(self.amd_sysfs + "/mem_info_vram_total").read())
                 used = int(open(self.amd_sysfs + "/mem_info_vram_used").read())
-                return total - used
+                # Room the park library got back from single frees is still counted as used by the card.
+                inside = self.park.reserved() - self.park.live() if getattr(self.park, "can_free", False) else 0
+                return total - used + inside
             except Exception:
                 return 0
         free, _ = torch.cuda.mem_get_info(d)
@@ -431,7 +434,8 @@ class GPUOffload:
             short = size + self.reserve - self._free_bytes(d)
             if short <= 0:
                 return d
-            if d != AMD and self._drop_fills(short, device=d) > 0 and self._free_bytes(d) - size >= self.reserve:
+            if (d != AMD or self._amd_fills()) and self._drop_fills(short, device=d) > 0 \
+                    and self._free_bytes(d) - size >= self.reserve:
                 return d
         return None
 
@@ -457,12 +461,15 @@ class GPUOffload:
         return freed
 
     def _drop_fills(self, size, device=None):
-        """Cached refills give way to pins: a pin is used at every step, a refill only when a model comes back."""
-        freed, keep = 0, []
+        """Cached refills give way to pins: a pin is used at every step, a refill only when a model comes back. On the
+        AMD card each one is given back with the park library's single free, once the copies using it are done."""
+        freed, keep, amd_ptrs = 0, [], []
         for f in self.fills:
             w = f[0]()
             if w is None:
                 self.filled[str(f[2])] -= f[1]
+                if f[3]:
+                    amd_ptrs.append(f[3])
                 continue
             if freed < size and (device is None or f[2] == device):
                 if getattr(w, FILL_TAG, None) is not None:
@@ -470,12 +477,32 @@ class GPUOffload:
                 self.filled[str(f[2])] -= f[1]
                 freed += f[1]
                 self.counts["refills_dropped"] += 1
+                if f[3]:
+                    amd_ptrs.append(f[3])
                 continue
             keep.append(f)
         self.fills = keep
-        if freed:
+        if freed or amd_ptrs:
             self.mm.sync_all_offload_streams()
+        if amd_ptrs:
+            torch.cuda.synchronize(self.work)
+            for ptr in amd_ptrs:
+                self.park.free(ptr)
         return freed
+
+    def _amd_fills(self, key=None):
+        """The AMD card holds copies for model switches only when the park library gives single buffers back (they
+        must make way for pins), and not when it copies much slower than RAM (a Radeon behind a chipset) unless the
+        model file is on a hard disk: there the disk or the page cache refills the card faster."""
+        if self.park is None or not getattr(self.park, "can_free", False) or not self.refills_on:
+            return False
+        gbps = next((g for d, g in (self.devices or []) if d == AMD), None)
+        if gbps is None:
+            return False
+        if self._slow_card(AMD, gbps):
+            path = _weight_file(key) if key is not None else None
+            return bool(path) and (_slow_disk(path) or "").endswith(HARD_DISK)
+        return True
 
     def _drop(self, module, e):
         mp = module.__dict__.get("_pins", {}).get(e[1])
@@ -694,10 +721,15 @@ class GPUOffload:
             n = fill.numel()
             if self._nbytes(r2) < n:
                 return False
-            self.poke(getattr(fill, TAG))
-            self.rt.copy(r2, fill, n, stream)
+            d = getattr(fill, TAG)
+            if d == AMD:
+                self._amd_copy(r2, fill, n, stream)
+                self._count("cached refill on the AMD card", n)
+            else:
+                self.poke(d)
+                self.rt.copy(r2, fill, n, stream)
+                self._count("cached refill", n)
             self.counts["refill_hits"] += 1
-            self._count("cached refill", n)
             return True
         if not self._model_file_backed(tensors):
             return False
@@ -705,17 +737,20 @@ class GPUOffload:
         self._count("refill from file", n)
         self.orig_cast_to_gathered(tensors, None, non_blocking=non_blocking, stream=stream, r2=r2)
         with self.lock, self.pause():
-            d = self._pick(n, slowest_first=True, amd=False)  # the fastest card's room for pins; none on the AMD card
+            d = self._pick(n, slowest_first=True, amd=self._amd_fills(key))  # the AMD card only if it frees singly
             if d is None:
                 return True                       # no room: this refill stays a disk read, as without this package
             try:
-                fill = torch.empty(n, dtype=torch.uint8, device=d)
+                if d == AMD:
+                    fill = self.park.empty_like(torch.empty(n, dtype=torch.uint8, device="meta"))
+                else:
+                    fill = torch.empty(n, dtype=torch.uint8, device=d)
             except torch.OutOfMemoryError:
                 return True
             setattr(fill, TAG, d)
             self.rt.copy(fill, r2, n, stream)     # after ComfyUI's own fill of r2, on the same stream
             setattr(key, FILL_TAG, fill)
-            self.fills.append([weakref.ref(key), n, d])
+            self.fills.append([weakref.ref(key), n, d, fill.data_ptr() if d == AMD else 0])
             self.filled[str(d)] = self.filled.get(str(d), 0) + n
             self.counts["refills_cached"] += 1
         return True
@@ -759,6 +794,7 @@ class GPUOffload:
                 "system_ram_gbps": round(self.ram_gbps, 2) if self.ram_gbps else None,
                 "pins_gb": {k: round(v / 1e9, 3) for k, v in self.kept.items()},
                 "refills_gb": {k: round(v / 1e9, 3) for k, v in self.filled.items()},
+                "amd_live_gb": round(self.park.live() / 1e9, 3) if self.park is not None else None,
                 "copies": {k: {"calls": v[0], "gb": round(v[1] / 1e9, 3)} for k, v in self.paths.items()},
                 "subsets": sorted(self.subsets),
                 **self.counts,

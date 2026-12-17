@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 (2026-12-18)
+
+- An AMD Radeon now also holds the copies for model switches (the weights that fit the working card, which ComfyUI
+  pushes off for the text encoder and the VAE and reads back from the model file for every image), when VRAMShare's park
+  library gives single buffers back (`Park.free`, VRAMShare after 2026-12-18) and the Radeon is not much slower than RAM.
+  RTX 3090 + Radeon RX 6800 XT both on CPU lanes: 16 GB of RAM 16.0 -> 11.8 s per image, 12 GB 16.2 -> 12.1 s, 8 GB
+  17.0 -> 14.1 s, a new prompt for each image at 16 GB 49.7 -> 24.4 s, with nothing or almost nothing read from the disk
+  ([results](docs/results.md#the-same-two-cards-on-another-board-both-in-slots-wired-to-the-cpu)). The first image
+  takes longer while the Radeon fills.
+- An older park library (no single free) keeps 0.3.0's behaviour.
+
 ## 0.3.0 (2026-12-17)
 
 - With an AMD Radeon as the only other card, system RAM comes first and the Radeon holds what does not fit there
