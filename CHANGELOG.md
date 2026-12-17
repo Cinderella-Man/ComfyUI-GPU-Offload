@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 (2026-12-17)
+
+- With an AMD Radeon as the only other card, system RAM comes first and the Radeon holds what does not fit there
+  (`GPU_OFFLOAD_RAM_FIRST`, by default on): the Radeon's copies cost ComfyUI 5-10 % per step against RAM's, so with
+  RAM to spare it was 4-8 % slower than ComfyUI alone, now level. A model file on a SATA disk or a hard disk keeps the
+  Radeon first, which was 1.4x faster than RAM first on a disk held to 500 MB/s
+  ([results](docs/results.md#an-rtx-3090-with-a-radeon-rx-6800-xt)). NVIDIA cards come first as before.
+- A card that copies into the working card much slower than system RAM (below 0.8x: a card behind the chipset next to
+  a working card on x16) holds nothing copied at every step, unless the model file is on a hard disk. With an RX 6800
+  XT behind a B550 chipset and an RTX 3090 on x16, 0.2.0 made ComfyUI 16-34 % slower; 0.3.0 is level with it.
+- A card ComfyUI puts a model on (its Select CLIP Device node) can copy to and from the other cards: the permission to
+  read another card's memory is now asked per pair of cards, not only for the card ComfyUI runs on.
+
 ## 0.2.0 (2026-12-17)
 
 - An AMD Radeon card can hold what does not fit an NVIDIA card, through VRAMShare's park library (`GPU_OFFLOAD_AMD`); the

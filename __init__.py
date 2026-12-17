@@ -13,6 +13,12 @@ Settings (environment variables, read once when ComfyUI starts):
                                runs on, fastest first (each is timed the first time a model does not fit)
   GPU_OFFLOAD_RESERVE_MB=1024  memory left free on each of those cards
   GPU_OFFLOAD_REFILLS=0        do not keep copies of the weights that do fit (see README, "Model switches")
+  GPU_OFFLOAD_RAM_FIRST=1      pinned system RAM first, as ComfyUI does it; the other cards only for what does not
+                               fit there. =0: the other cards first. Default: RAM first when the AMD card is the only
+                               other card, unless the model file is on a SATA disk or a hard disk; NVIDIA cards first.
+                               By default a card that copies much slower than system RAM (behind a chipset, next to a
+                               working card on x16) holds nothing copied at every step, unless the model file is on a
+                               hard disk; =0 uses it anyway
   GPU_OFFLOAD_AMD=<folder>     also use an AMD Radeon card beside an NVIDIA one, through VRAMShare's park library
                                (the folder of vramshare_park.py and libvramshare_park.so; VRAMShare's AMD guide first)
   GPU_OFFLOAD_AMD_PUSH=0       the NVIDIA card reads the Radeon instead of the Radeon writing (slower across a chipset)
@@ -32,7 +38,7 @@ import weakref
 
 import torch
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
@@ -43,11 +49,77 @@ DEFAULT_SUBSETS = ("weights", "weights-fast")
 TAG = "_gpu_offload"            # attribute on a buffer kept on another card: the card it is on (AMD for the Radeon)
 AMD = "amd"                   # the Radeon held through VRAMShare's park library, in the list of cards
 FILL_TAG = "_gpu_offload_fill"  # attribute on a model weight: its cached copy on another card
+HARD_DISK = ", a hard disk"      # the end of _slow_disk()'s answer for a rotating disk
 
 
 def _env_list(name):
     value = os.environ.get(name, "").strip()
     return [x.strip() for x in value.split(",") if x.strip()] if value else None
+
+
+_maps = []          # [(start, end, path)] of the files this process maps, from /proc/self/maps
+_disks = {}         # st_dev -> the slow disk's name, or None
+
+
+def _weight_file(module):
+    """The model file a module's weight is mapped from, or None (not mapped from a file, or not found)."""
+    w = getattr(module, "weight", None)
+    x = getattr(w, "_qdata", w) if w is not None and "QuantizedTensor" in type(w).__name__ else w
+    if not torch.is_tensor(x) or x.device.type != "cpu":
+        return None
+    ptr = x.data_ptr()
+    for reread in (False, True):
+        if reread:
+            try:
+                with open("/proc/self/maps") as f:
+                    _maps[:] = [(int(a, 16), int(b, 16), parts[5]) for parts in (l.split(None, 5) for l in f)
+                                if len(parts) == 6 and parts[5].startswith("/")
+                                for a, b in [parts[0].split("-")]]
+            except OSError:
+                return None
+        for a, b, path in _maps:
+            if a <= ptr < b:
+                return path.strip()
+    return None
+
+
+def _slow_disk(path):
+    """The name of the disk a file is on when it is a SATA, SAS or USB disk or a hard disk (at most about 0.5 GB/s),
+    else None: NVMe, and anything not recognised (device mapper and RAID are followed to their disks)."""
+    try:
+        dev = os.stat(path).st_dev
+    except OSError:
+        return None
+    if dev not in _disks:
+        _disks[dev] = _slow_block("/sys/dev/block/%d:%d" % (os.major(dev), os.minor(dev)))
+    return _disks[dev]
+
+
+def _slow_block(sys_path, depth=0):
+    p = os.path.realpath(sys_path)
+    if not os.path.isdir(p):
+        return None                                   # not a block device: a network or memory file system
+    if os.path.exists(os.path.join(p, "partition")):
+        p = os.path.dirname(p)
+    slaves = os.path.join(p, "slaves")
+    if depth < 4 and os.path.isdir(slaves) and os.listdir(slaves):
+        for s in sorted(os.listdir(slaves)):          # LUKS, LVM, RAID: slow if any disk under it is
+            slow = _slow_block(os.path.join(slaves, s), depth + 1)
+            if slow:
+                return slow
+        return None
+    name = os.path.basename(p)
+    if name.startswith("nvme"):
+        return None
+    try:
+        rotational = open(os.path.join(p, "queue", "rotational")).read().strip() == "1"
+    except OSError:
+        rotational = False
+    if rotational:
+        return name + HARD_DISK
+    if name.startswith(("sd", "hd", "mmcblk")):
+        return name
+    return None
 
 
 class _MemLocation(ctypes.Structure):
@@ -86,6 +158,7 @@ class Runtime:
         self.get_last_error = f("GetLastError")
         self.error_string = f("GetErrorString")
         self.error_string.restype = ctypes.c_char_p
+        self.granted = {}            # (owner, reader) -> '' or why not
 
     def err(self, code):
         return self.error_string(code).decode()
@@ -114,6 +187,11 @@ class Runtime:
         """dst <- src, raw bytes, on `stream` (a stream of the working card): its copy engine pulls from or pushes to
         the other card, in order with ComfyUI's own work on that stream."""
         dev = stream.device if stream is not None else dst.device
+        # The card doing the copy must be allowed into the other card's memory. Granted once per pair: the working
+        # card at the start, another card (a text encoder ComfyUI put there) on its first copy.
+        for other in (src.device, dst.device):
+            if other.type == "cuda" and other.index != dev.index and (other.index, dev.index) not in self.granted:
+                self.granted[(other.index, dev.index)] = self.grant(other.index, dev.index)
         with torch.cuda.device(dev):
             handle = stream.cuda_stream if stream is not None else torch.cuda.current_stream(dev).cuda_stream
             e = self.memcpy_async(dst.data_ptr(), src.data_ptr(), nbytes, 4, handle)   # 4: direction from pointers
@@ -135,6 +213,9 @@ class GPUOffload:
         self.reserve = int(float(os.environ.get("GPU_OFFLOAD_RESERVE_MB", "1024")) * 2**20)
         self.subsets = set(_env_list("GPU_OFFLOAD_SUBSETS") or DEFAULT_SUBSETS)
         self.refills_on = os.environ.get("GPU_OFFLOAD_REFILLS", "1") != "0"
+        rf = os.environ.get("GPU_OFFLOAD_RAM_FIRST", "auto").strip().lower()
+        self.ram_first = True if rf == "1" else False if rf == "0" else None   # None: decided per model file
+        self.ram_first_said = set()  # the auto choices already logged
         self.requested = _env_list("GPU_OFFLOAD_DEVICES")
         self.lock = threading.RLock()
         self.devices = None          # decided the first time a model does not fit: [(torch.device, GB/s)], fastest first
@@ -150,7 +231,8 @@ class GPUOffload:
         self.park = None             # vramshare_park.Park when an AMD card is used
         self.amd_sysfs = None        # its /sys/class/drm/cardN/device
         self.counts = {"kept": 0, "to_ram": 0, "dropped": 0, "skipped_writable": 0, "pokes": 0,
-                       "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0}
+                       "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0, "ram_first_pinned": 0,
+                       "slow_card_skipped": 0}
 
     # ---- which cards, how fast ------------------------------------------------------------------------------
     def _copy_gbps(self, src, dst_dev, n=6):
@@ -197,6 +279,7 @@ class GPUOffload:
         out = []
         for d in cands:
             why = self.rt.grant(d.index, work.index)
+            self.rt.granted[(d.index, work.index)] = why
             if why:
                 log.info("ComfyUI-GPU-Offload: %s: %s; its copies go through system RAM", d, why)
             try:
@@ -219,8 +302,8 @@ class GPUOffload:
         for d, gbps in out:
             note = ""
             if self.ram_gbps and gbps < 0.8 * self.ram_gbps:
-                note = (" (slower than system RAM; it still helps when RAM is too small for the model, see the "
-                        "README)")
+                note = (" (slower than system RAM: used only for a model file on a hard disk, or with "
+                        "GPU_OFFLOAD_RAM_FIRST=0)")
             log.info("ComfyUI-GPU-Offload: %s %s -> %s at %.1f GB/s, system RAM %.1f GB/s%s",
                      d, self._name(d), work, gbps, self.ram_gbps or 0, note)
         if not out:
@@ -336,12 +419,14 @@ class GPUOffload:
                 return d
         return None
 
-    def _pick_for_pin(self, size):
+    def _pick_for_pin(self, size, slow_ok=True):
         """A pin is copied in at every step: the fastest card, making room there by dropping cached refills (used
-        once per model switch) before going to a slower card."""
+        once per model switch) before going to a slower card; a card much slower than RAM only when slow_ok."""
         busy = self._busy_devices()
-        for d, _ in self.devices:
+        for d, gbps in self.devices:
             if d != AMD and d.index in busy:
+                continue
+            if not slow_ok and self._slow_card(d, gbps):
                 continue
             short = size + self.reserve - self._free_bytes(d)
             if short <= 0:
@@ -402,6 +487,48 @@ class GPUOffload:
         self.counts["dropped"] += 1
 
     # ---- replaces comfy.pinned_memory.pin_memory ------------------------------------------------------------
+    def _ram_first_for(self, module):
+        """RAM first, or the other cards first, for this module's pin. Set by GPU_OFFLOAD_RAM_FIRST=1/0; by default
+        RAM first when the AMD card is the only other card (its copy holds ComfyUI's thread until it is done, which
+        costs 5-10 % per step against RAM: measured with an RX 6800 XT and an RTX 3090), except for a model file on
+        a SATA disk or a hard disk, which reads slower than the AMD card copies. NVIDIA cards copy without holding
+        ComfyUI up, and come first as before."""
+        if self.ram_first is not None:
+            return self.ram_first
+        with self.lock, self.pause():
+            if self.devices is None:
+                self.devices = self._decide_devices()
+        if not self.devices or any(d != AMD for d, _ in self.devices):
+            return False
+        path, disk = self._disk_for(module)
+        first = disk is None
+        key = path or ""
+        if key not in self.ram_first_said:
+            self.ram_first_said.add(key)
+            if first:
+                log.info("ComfyUI-GPU-Offload: system RAM first, the AMD card for what does not fit there (%s; "
+                         "GPU_OFFLOAD_RAM_FIRST=0: the AMD card first)",
+                         "%s is not on a SATA disk or a hard disk" % os.path.basename(path) if path
+                         else "the model file was not found")
+            else:
+                log.info("ComfyUI-GPU-Offload: the AMD card first: %s is on a slow disk (%s), which reads slower "
+                         "than the AMD card copies (GPU_OFFLOAD_RAM_FIRST=1: system RAM first)",
+                         os.path.basename(path), disk)
+        return first
+
+    @staticmethod
+    def _disk_for(module):
+        """(the model file a module's weight is mapped from, the slow disk it is on or None)."""
+        path = _weight_file(module)
+        return path, (_slow_disk(path) if path else None)
+
+    def _slow_card(self, d, gbps):
+        """A card that copies into the working card well below system RAM's speed (a card behind the chipset next
+        to a working card on the CPU's x16 lanes): ComfyUI's own reads of the model file (page cache, NVMe) are
+        (even a disk held to 500 MB/s) faster than it for the weights RAM cannot hold: 17-34 % slower per image with an RX 6800 XT behind a B550
+        chipset (3.2 GB/s) and an RTX 3090 on x16 (RAM 24.9 GB/s)."""
+        return bool(self.ram_gbps) and gbps < 0.8 * self.ram_gbps
+
     def pin_memory(self, module, subset="weights", size=None):
         if subset not in self.subsets:
             return self.orig_pin_memory(module, subset=subset, size=size)
@@ -411,6 +538,13 @@ class GPUOffload:
             return self.orig_pin_memory(module, subset=subset, size=size)
         if self.pm.get_pin(module, subset) is not None:
             return None
+        ram_first = self._ram_first_for(module)
+        if ram_first:
+            # System RAM first, as ComfyUI does it; the other cards only for what ComfyUI cannot pin there.
+            r = self.orig_pin_memory(module, subset=subset, size=size)
+            if self.pm.get_pin(module, subset) is not None:
+                self.counts["ram_first_pinned"] += 1
+                return r
         if size is None:
             size = self.mem.vram_aligned_size([module.weight, module.bias])
         if size == 0:
@@ -420,9 +554,22 @@ class GPUOffload:
                 self.devices = self._decide_devices()
             if not self.devices:
                 return self.orig_pin_memory(module, subset=subset, size=size)
-            d = self._pick_for_pin(size)
+            # A card slower than RAM only for a model file on a hard disk, or when GPU_OFFLOAD_RAM_FIRST=0 asks for the
+            # other cards first. A SATA SSD is not slow enough: with the disk held to 500 MB/s the Radeon behind the
+            # chipset was still 14 % slower than ComfyUI alone (each step from it costs more than the reads it saves).
+            slow_ok = self.ram_first is False or (any(self._slow_card(c, g) for c, g in self.devices)
+                                                  and (self._disk_for(module)[1] or "").endswith(HARD_DISK))
+            d = self._pick_for_pin(size, slow_ok)
             if d is None and self._drop_inactive(size, pin_state) > 0:
-                d = self._pick_for_pin(size)
+                d = self._pick_for_pin(size, slow_ok)
+            if d is None and not slow_ok and all(self._slow_card(c, g) for c, g in self.devices):
+                self.counts["slow_card_skipped"] += 1
+                if self.counts["slow_card_skipped"] == 1:
+                    log.info("ComfyUI-GPU-Offload: the other cards copy slower than system RAM and the model file "
+                             "is not on a hard disk: ComfyUI keeps what does not fit, as without this package "
+                             "(GPU_OFFLOAD_RAM_FIRST=0: use the other cards anyway)")
+                # ComfyUI already had its try above when RAM came first; not a second one.
+                return r if ram_first else self.orig_pin_memory(module, subset=subset, size=size)
             if d is None:
                 self.counts["to_ram"] += 1
                 if self.counts["to_ram"] == 1:

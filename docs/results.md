@@ -1,10 +1,150 @@
 # Results
 
-Every measurement behind the README, on my two test machines, 2026-12-17. Each row compares ComfyUI v0.49.0 alone with
-ComfyUI and this package, on the same machine, with the same settings and seeds. **Every image made with the package
-was pixel for pixel the same as ComfyUI's own** (compared with a script, 3-4 images per row).
+Every measurement behind the README, on my two test machines, 2026-12-17. **Each row gives ComfyUI the same cards as
+the package, each side at its best**: ComfyUI's own ways to use another card (the text encoder or the VAE on it) and
+its own options (`--disable-fast-disk`) were tried, and the table shows the best of them. Where ComfyUI cannot use a
+card at all (a Radeon beside an NVIDIA card), its best is without it. **Every image made with the package was pixel
+for pixel the same as ComfyUI's own** (compared with a script, every image of every row).
 
-## The machine
+## How it was measured
+
+- **Less RAM**: ComfyUI ran in a memory cgroup (`systemd-run --scope -p MemoryMax=16G -p MemorySwapMax=0`), which
+  ComfyUI recognizes ("RAM limited by cgroup to 16384 MB"). The page cache counts towards it, as on a machine with
+  that much RAM.
+- **A slow disk**: the same cgroup with a read limit on the model disk (`-p IOReadBandwidthMax="/dev/nvme0n1 500M"`),
+  as fast as a SATA SSD.
+- **A smaller card**: a second process held 12 GiB of the working card.
+- **Before every row**: the page cache was dropped (`echo 3 > /proc/sys/vm/drop_caches`) and ComfyUI started anew.
+  Each row made 6 images (4 for the longest); the first is the cold start, and the tables show the median of the
+  others, with their range where it matters.
+- **A new prompt for each image**: the same prompt with ", shot 2 of a series", ", shot 3 ..." appended, so the text
+  encoder runs every time.
+- **Disk reads**: the ComfyUI process's own `read_bytes` (`/proc/<pid>/io`) per image.
+- **Workloads**: MiniMax H3 text to image, ComfyUI's template `image_minimax_h3_t2i` with its LoRA switch off, an
+  int8 fine-tune of 34 GB, the int8 Qwen3-VL 32B text encoder of 27 GB, 10 steps at 1024x1024. Qwen Image 2.1 text to
+  image, ComfyUI's template `image_qwen_image_2_1_t2i` with the bf16 model of 14.2 GB, the int8 Qwen3-VL 8B text
+  encoder, 25 steps at 1024x1024, cfg 1.
+- **Power**: every RTX 3090 limited to 250 W.
+
+## An RTX 3090 with a Radeon RX 6800 XT
+
+| | |
+|---|---|
+| CPU, board, RAM | Ryzen 9 3900X, MSI MPG B550 GAMING PLUS, 32 GB of RAM (less where said), Samsung 980 PRO NVMe |
+| Cards | Radeon RX 6800 XT 16 GB in the CPU's slot (PCIe 4.0 x16); RTX 3090 24 GB, ComfyUI's card, behind the B550 chipset (PCIe 3.0 x4) |
+| Driver | NVIDIA's closed 580.178.04 with VRAMShare's `nvidia-drm` option; amdgpu with VRAMShare's `amdgpu_nv_peer` |
+| Software | Ubuntu 26.04.1, kernel 7.0; ComfyUI v0.49.0 with comfy-aimdo 0.6.2, PyTorch 2.14.1 (CUDA 13.0); VRAMShare's park library; this package 0.2.0 (the Radeon first; RAM-first rows with `GPU_OFFLOAD_RAM_FIRST=1`, 0.3.0's default on an NVMe) |
+
+ComfyUI runs on the RTX 3090 and cannot use the Radeon, so ComfyUI alone is its best on this machine. Its option
+`--disable-fast-disk` made it slower (16 GB of RAM: 58.3 s per image against 42.2 s, a new prompt each image 67.2 s
+against 62.9 s), so the rows use its defaults.
+
+**How fast the copies are.** In this slot everything that goes into the 3090, from RAM, disk or the Radeon, is
+capped at about 3 GB/s:
+
+| Into the RTX 3090 | GB/s |
+|---|---|
+| the Radeon writing (VRAMShare's `nvidia-drm`) | 2.9 |
+| the 3090 reading the Radeon (NVIDIA's own `nvidia-drm`) | 0.6 |
+| pinned system RAM | 2.7 |
+
+**MiniMax H3**, seconds per image (range), the sampler's seconds per step:
+
+| | ComfyUI alone | The Radeon holding the rest | |
+|---|---|---|---|
+| 24 GB of RAM | 37.60 (37.38-38.23), 2.97 s/step | 39.14 (39.13-39.40), 3.12 s/step | 4 % slower |
+| 16 GB of RAM | 42.15 (41.90-42.34), 3.46 s/step, 9.8 GB read from disk per image | **39.14** (39.09-39.41), 3.11 s/step, nothing read | 7 % faster |
+| 12 GB of RAM | 43.67 (43.62-43.71), 3.58 s/step, 60.8 GB read | **39.75** (39.68-39.77), 3.12 s/step, 9.9 GB read | 9 % faster |
+| 24 GB, a new prompt each image | 58.65 (58.64-58.67), 60.1 GB read | 58.19 (58.13-58.23), 47.7 GB read | level |
+| 16 GB, a new prompt each image | 62.93 (62.68-63.00), 63.0 GB read | **58.03** (57.98-58.21), 49.0 GB read | 8 % faster |
+| 16 GB, 30 steps | 111.31 (111.30-111.64), 3.46 s/step | **101.62** (101.45-101.65), 3.12 s/step | 9 % faster |
+| 16 GB, 30 steps, a new prompt each image | 132.12 (131.75-132.36) | **120.50** (120.46-120.65) | 9 % faster |
+| 16 GB, 1536x1536 | 49.12 (48.77-49.13), 3.65 s/step | **44.74** (44.73-45.15), 3.20 s/step | 9 % faster |
+| 24 GB, **RAM-first** (`GPU_OFFLOAD_RAM_FIRST=1`: RAM first, the Radeon for the rest) | 37.60 | 38.18 (38.08-38.20), 3.03 s/step | level |
+| 16 GB, RAM-first | 42.15, 9.8 GB read | 39.07 (38.80-39.10), 3.08 s/step, 9.6 GB read | 7 % faster |
+| 16 GB, RAM-first, a new prompt each image | 62.93, 63.0 GB read | 59.31 (59.29-59.41), 3.07 s/step, 60.6 GB read | 6 % faster (Radeon-first: 8 %) |
+| 8 GB of RAM | 43.64 (43.63-43.77), 3.56 s/step, **79 GB read per image** | **39.74** (39.72-39.76), 3.12 s/step, 9.9 GB read | 9 % faster |
+| **16 GB, a slow disk** (500 MB/s, like a SATA SSD) | 55.87 (55.68-56.20), 3.46 s/step, 9.8 GB read | **39.26** (39.21-44.15), 3.13 s/step, nothing read | **1.42x faster** |
+| 16 GB, a slow disk, a new prompt each image (4 images) | 160.00 (159.98-160.18), 3.91 s/step, 63.0 GB read | **133.57** (133.49-133.57), 3.13 s/step, 49.5 GB read | 1.20x faster |
+| 24 GB, RAM-first, a new prompt each image | 58.65 | 58.16 (57.85-58.31), 3.01 s/step | level |
+| 12 GB, RAM-first | 43.67, 60.8 GB read | **38.63** (38.58-38.68), 3.02 s/step, 9.8 GB read | 12 % faster |
+| 16 GB, a slow disk, RAM-first | 55.87 | 52.17 (52.16-52.22), 3.08 s/step, 9.6 GB read | 7 % faster (the Radeon first: 1.42x) |
+| 16 GB, **without VRAMShare's `nvidia-drm`** (the 3090 reads the Radeon) | 42.15 | 67.80 (67.11-68.06), 6.08 s/step | 1.6x slower |
+
+The Radeon holds the 15.2 GB copied in at every step; the 16 GB card has no room left for copies for model switches,
+so with a new prompt each image the text encoder and the model still come off the disk in turns.
+
+**Qwen Image** (fits the 3090), 16 GB of RAM: 29.05 s per image either way, 1.09 s/step: the package changes nothing.
+On a 12 GB card (12 GiB of the 3090 held by another process) the 5 GB that does not fit stays in RAM even at 10 GB,
+and the Radeon is slower: 16 GB of RAM 57.73 s alone against 62.36 s (2.14 against 2.42 s/step), 10 GB 57.65 against
+62.27 s. The Radeon's copy into the 3090 holds ComfyUI's thread until it is done, while a copy from RAM lets it go
+ahead and queue the next layers: that costs 5-10 % per step wherever RAM could hold the rest. RAM-first avoids it: 58.11 s (58.09-58.19), 2.16 s/step, level with ComfyUI alone.
+
+**RAM first or the Radeon first.** RAM-first was never slower than ComfyUI alone (at worst 0.7 %, within the spread) and as good or better with the NVMe, but on the disk held to 500 MB/s it kept only 7 % of the 42 %: ComfyUI's own copies in RAM leave less of it to the page cache, and the weights that fit the 3090 come back from the disk for every image (9.6 GB). So 0.3.0 keeps RAM first by default and puts the Radeon first for a model file on a SATA disk or a hard disk (it looks the disk up under `/sys/dev/block`; NVMe, and anything it does not recognise, count as fast). The slow-disk rows ran on the NVMe with a read limit and the Radeon first set by hand; a real SATA disk or hard disk is not yet measured.
+
+## The same two cards on another board, both in slots wired to the CPU
+
+| | |
+|---|---|
+| CPU, board, RAM | Ryzen 9 5900X, Gigabyte X570 AORUS ULTRA, 121 GB of RAM (less through the cgroup, as above) |
+| Cards | RTX 3090 24 GB (ComfyUI's card) and Radeon RX 6800 XT 16 GB, each in a slot wired to the CPU (x8/x8, PCIe 4.0); a third card (an RTX 3090 behind the chipset) hidden from ComfyUI with its own `--cuda-device`, so both sides see one NVIDIA card |
+| Driver | NVIDIA 620.73.04 (open) with VRAMShare's `nvidia-drm` option; amdgpu with VRAMShare's `amdgpu_nv_peer` |
+| Disk | the models on a Crucial P3 2 TB (PCIe 3.0 NVMe) under LUKS disk encryption and LVM |
+| Software | Ubuntu 26.04, kernel 7.0; ComfyUI v0.49.0, PyTorch 2.14.1 (CUDA 13.0); this package 0.3.0 |
+
+The package's own timing: the Radeon into the 3090 at 13.3 GB/s, pinned RAM at 13.4 GB/s. MiniMax H3, seconds per
+image (range), 6 images per row (4 where marked):
+
+| | ComfyUI alone | RAM first, the Radeon for the rest (0.3.0's default) | The Radeon first (`GPU_OFFLOAD_RAM_FIRST=0`) |
+|---|---|---|---|
+| 24 GB | **11.59** (11.58-13.53), 0.65 s/step | 12.04 (12.03-13.77), 0.68 s/step: 4 % slower | |
+| 16 GB | 17.25 (17.23-17.38), 0.79 s/step, 9.8 GB read per image | 16.04 (16.03-16.11), 0.68 s/step, 9.8 GB read: 7 % faster | **13.03** (12.89-14.87), 0.76 s/step, nothing read: 1.32x |
+| 12 GB | 47.71 (38.96-111.88), 2.96 s/step, 60.8 GB read | **16.21** (16.16-16.38), 0.70 s/step, 9.7 GB read: 2.9x on the median | 26.56 (17.04-36.07), 9.9 GB read |
+| **8 GB** (4 images) | 58.66 (58.65-58.90), 4.93 s/step, **96 GB read per image** | **17.04** (17.03-17.59), 0.76 s/step, 9.9 GB read: **3.4x** | 17.05 (17.04-17.08) |
+| 16 GB, a new prompt each image (4 images) | 52.19 (51.95-126.32), 62.9 GB read | 49.70 (49.63-49.87), 60.6 GB read: 5 % faster | **42.94** (42.91-43.11), 49.3 GB read: 1.22x |
+| 32 GB, a new prompt each image (4 images) | **41.81** (41.81-41.88), 49.6 GB read | 41.81 (41.81-41.83): level | 42.90 (42.85-43.11): 3 % slower |
+| 16 GB, the disk held to 500 MB/s (4 images) | 30.61 (30.59-30.61), 9.8 GB read | 29.56 (29.56-29.72), 9.8 GB read: 3 % faster | **13.04** (13.03-20.37: the first still filling), nothing read: **2.35x** |
+
+**The disk during ComfyUI alone at 12 GB** (its read rate and busy time once a second): the model load and the first
+image 1.6-1.8 GB/s with the NVMe 55-60 % busy; the slowest image (112 s) 0.35-0.40 GB/s with the NVMe 87-89 % busy:
+the page cache, short of RAM, evicting and re-reading in small pieces. So ComfyUI alone never reached the disk's top
+speed, and its uneven times come from that read pattern. **The disk's top speed** through the same layers (16 GiB of
+the model file, GNU dd): direct reads 2.6 GB/s with one reader, 3.24 GB/s with four; buffered through the page cache
+0.60 GB/s. ComfyUI alone read at up to 1.8 GB/s. On a faster, unencrypted disk ComfyUI alone would read faster and the
+gains would be smaller.
+
+**RAM first or the Radeon first, with a Radeon as fast as RAM:** RAM first was level or best at 24 GB, 32 GB with a new
+prompt each image, 12 GB and 8 GB; the Radeon first was better at 16 GB (13.03 against 16.04 s; 42.94 against 49.70 s
+with a new prompt) and on the slow disk (2.35x; the package puts it first by itself for a model file on a SATA disk or
+a hard disk). RAM first stays the default. Every image identical (62 compared), no driver errors.
+
+At 24 GB RAM first leaves 2 of 194 per-step weights on the Radeon, and the Radeon's copy, which holds ComfyUI's thread
+until it is done, costs 4 % per step.
+
+## The same two cards swapped: the 3090 on x16, the Radeon behind the chipset
+
+The layout most boards with one fast slot give you: the RTX 3090 in the CPU's x16 slot (PCIe 4.0 x16), the Radeon RX
+6800 XT behind the B550 chipset (PCIe 3.0 x4). The package's own timing: the Radeon into the 3090 at 3.2 GB/s, pinned
+RAM at 24.9-25.0 GB/s. Everything else as above. MiniMax H3, seconds per image (range):
+
+| | ComfyUI alone | 0.3.0 before the slow-card rule (RAM first, the rest on the Radeon) | The Radeon first (`GPU_OFFLOAD_RAM_FIRST=0`) |
+|---|---|---|---|
+| 24 GB | 9.04 (9.03-9.53), 0.39 s/step | 9.13 (9.04-9.53), level | |
+| 16 GB | **13.73** (13.71-13.81), 0.75 s/step, 9.8 GB read | 18.37 (18.33-18.38), 1.20 s/step: 34 % slower | 33.74 (33.64-34.11), 2.79 s/step: 2.5x slower |
+| 12 GB | **20.21** (20.17-20.23), 1.40 s/step, 60.8 GB read | 23.55, 1.72 s/step, 9.8 GB read: 17 % slower | 34.73 (34.60-34.77) |
+| 8 GB (4 images) | **24.60** (24.60-24.74), 1.82 s/step, 79.2 GB read | 30.22 (30.21-30.56), 2.39 s/step, 9.8 GB read: 23 % slower | |
+| 16 GB, a new prompt each image (4 images) | **29.78** (29.66-29.85), 63.0 GB read | 34.86 (34.69-34.92): 17 % slower | |
+| 16 GB, the disk held to 500 MB/s | **29.71** (29.43-29.72), 9.8 GB read | 34.57: 16 % slower | 33.88 (33.71-39.71), nothing read: 14 % slower |
+| **16 GB, the disk held to 200 MB/s** (a hard disk's speed; 4 images) | **59.19** (59.19-59.19), 0.70 s/step, 9.8 GB read | | **33.87** (33.67-51.79: the first image after the cold one still filling the Radeon), 2.80 s/step, nothing read: **1.75x faster** |
+
+The NVMe on the CPU's lanes feeds ComfyUI faster than the Radeon through the chipset, even at 79 GB per image. Each
+step from the Radeon costs about 21 s per image against RAM; the reads it saves take 20 s at 500 MB/s but 49 s at
+200 MB/s, a hard disk's speed, where the Radeon first is 1.75x faster. **With the
+slow-card rule** (0.3.0: a card below 0.8x RAM's speed holds no per-step weights unless the model file is on a hard
+disk), 16 GB: **13.69 s** (13.64-13.70; the final 0.3.0, which no longer asks ComfyUI twice for a RAM pin: 13.57 s),
+the 500 MB/s disk: **30.12 s** (30.10-30.14): level with ComfyUI alone, nothing on the Radeon. Every image identical (62 compared).
+
+## Three RTX 3090s
 
 | | |
 |---|---|
@@ -13,26 +153,7 @@ was pixel for pixel the same as ComfyUI's own** (compared with a script, 3-4 ima
 | Driver | NVIDIA 620.73.04 with the patch of [the P2P guide](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus): CUDA P2P between all three cards |
 | Software | Ubuntu 26.04, kernel 7.0; ComfyUI v0.49.0 with comfy-aimdo 0.6.2, PyTorch 2.14.1 (CUDA 13.0); the models on a PCIe 3.0 NVMe (Crucial P3) |
 
-## How it was measured
-
-- **Less RAM**: ComfyUI ran in a memory cgroup (`systemd-run --scope -p MemoryMax=16G -p MemorySwapMax=0`), which
-  ComfyUI recognizes ("RAM limited by cgroup to 16384 MB"). The page cache counts towards it, as on a machine with
-  that much RAM.
-- **A smaller card**: a second process held 12 GiB of the working card.
-- **Before every row**: the page cache was dropped (`echo 3 > /proc/sys/vm/drop_caches`) and ComfyUI started anew.
-  The first image of each row is the cold start; the tables show the images after it.
-- **A new prompt for each image**: the same prompt with ", shot 2 of a series", ", shot 3 ..." appended, so the text
-  encoder runs every time.
-- **Disk reads**: the ComfyUI process's own `read_bytes` (`/proc/<pid>/io`) per image.
-- **Workloads**: MiniMax H3 text to image, ComfyUI's template `image_minimax_h3_t2i` with its LoRA switch off, an
-  int8 fine-tune of 34 GB, the int8 Qwen3-VL 32B text encoder of 27 GB, 10 steps at 1024x1024. Qwen Image 2.1 text to
-  image, ComfyUI's template `image_qwen_image_2_1_t2i` with the bf16 model of 14.2 GB, the int8 Qwen3-VL 8B text
-  encoder, 1024x1024, cfg 1.
-- **The other cards**: the x8 card unless "two cards" (then the x8 card and the chipset card).
-- **Versions**: 0.1.0 on the three RTX 3090s, 0.2.0 with the Radeon; 0.2.0 rerun on the RTX 3090s gave the same
-  numbers and the same images.
-
-## How fast the copies are
+**How fast the copies are.**
 
 64 MiB copies into the working card, on one of its streams, in a process set up as ComfyUI sets it up:
 
@@ -60,28 +181,55 @@ the package gains only where RAM runs short.
 
 ## With less RAM, the same prompt
 
-| Workload | ComfyUI alone | With the package (one card) |
+H3, 16 GB of RAM, 6 images per row, seconds per image after the first:
+
+| | Seconds per image | Disk read per image |
 |---|---|---|
-| H3, 32 GB | 12.55 / 11.60 s per image | 15.54 / 11.54 s |
-| H3, 16 GB | **17.05 / 16.88 s, 1.25-1.28 it/s, 9.8 GB read from disk per image** | **12.73 / 11.36 s, 1.54 it/s, 4.4 / 0 GB read** |
-| Qwen Image on a ~12 GB card, 16 GB | 29.75 / 29.86 s | 29.77 / 30.04 s |
+| ComfyUI, one card | 26.8, 36.3, 36.4, 18.6, 17.2 (the sampler steady at 1.26 it/s; the rest are stalls outside it) | 9.8 GB |
+| ComfyUI, the text encoder on the x8 card | 29.4-29.6 once warm | 44 GB |
+| ComfyUI, `--disable-fast-disk` | 59-111 | 65-85 GB |
+| the package, one other card | **11.54** (11.53-13.17), 1.54 it/s | 0 |
 
-At 32 GB ComfyUI keeps the 15 GB of H3 that do not fit in pinned RAM, and the package gains nothing. At 16 GB it
-cannot: part of those weights comes off the disk at every step, and the package is 1.5 times as fast. The 4.7 GB of
-Qwen Image that do not fit its card fit 16 GB of RAM.
+With 32 GB ComfyUI keeps the 15 GB of H3 that do not fit in pinned RAM (11.6-12.6 s per image), and the package gains
+nothing. At 16 GB it cannot: part of those weights comes off the disk at every step. Qwen Image on a ~12 GB card was
+level at 16 GB (29.75 / 29.86 s alone, 29.77 / 30.04 s with the package): the 4.7 GB that does not fit its card fits
+16 GB of RAM.
 
-## With less RAM, a new prompt for each image
+## With less RAM, a new prompt for each image: every side at its best
 
-The text encoder (27 GB) and the model (34 GB) take turns on the card, and each pushes the other off.
+The text encoder (27 GB) and the model (34 GB) take turns on the card, and each pushes the other off. ComfyUI's own
+ways to use the other cards are its Select CLIP Device and Select VAE Device nodes: the text encoder on another card
+(then it stays loaded there and never pushes the model off), and the VAE on a third. 6 images per row (4 for
+ComfyUI's multi-card rows), seconds per image (range):
 
-| | ComfyUI alone | One other card | Two other cards |
-|---|---|---|---|
-| 32 GB | 41.24 / 41.37 s, 49.6 GB read per image | 36.59 / 36.59 s, 41.0 GB | **20.71 / 19.78 / 18.55 s, 5.0 / 0 / 0 GB** |
-| 16 GB | 51.87 / 52.16 / 52.16 s, 62.9 GB, 1.02-1.03 it/s | 36.08 / 35.94 / 36.08 s, 41.0 GB | **25.34 / 26.08 / 24.78 s, 17.1 GB** |
-| 121 GB (for comparison) | 19.59 / 19.22 / 19.61 s, nothing read | | |
+| 32 GB of RAM | Seconds per image | Disk read per image |
+|---|---|---|
+| ComfyUI, one card | **43.16** (43.10-43.18) | 49.6 GB |
+| ComfyUI, `--disable-fast-disk` | 50.17 (47.12-103.99) | 39.3 GB |
+| ComfyUI, the text encoder on the x8 card | 65.34 (63.67-65.68) | 97.8 GB |
+| the same, `--disable-fast-disk` | 63.68 (63.51-147.62) | 97.9 GB |
+| ComfyUI, the text encoder on the x8 card, the VAE on the chipset card | 56.71 (56.67-56.72) | 88.0 GB |
+| the package, one other card (x8) | 37.08 (37.08-37.10) | 40.9 GB |
+| the package, the text encoder on the chipset card (ComfyUI's node), the rest on the x8 card | 19.26 (19.21-19.32) | 7.0 GB |
+| the package, two other cards | **18.55** (18.40-21.06) | 0 |
 
-With two other cards, 32 GB of RAM ran as fast as 121 GB. One card has room for the 15 GB needed at every step and
-about 9 GB of the weights that come back at each switch; the second card holds another 24 GB of those.
+| 16 GB of RAM | Seconds per image | Disk read per image |
+|---|---|---|
+| ComfyUI, one card | **52.68** (52.48-141.83) | 62.9 GB |
+| ComfyUI, `--disable-fast-disk` | 63.76 (63.37-64.15) | 60.5 GB |
+| ComfyUI, the text encoder on the x8 card | 128.22 (115.43-163.25) | 71.4 GB |
+| the same, `--disable-fast-disk` | 122.30 (108.33-143.95) | 36.9 GB |
+| ComfyUI, the text encoder on the x8 card, the VAE on the chipset card | 110.42 (108.69-122.16) | 63.0 GB |
+| the package, one other card (x8) | 37.09 (37.08-121.34) | 40.9 GB |
+| the package, the text encoder on the chipset card, the rest on the x8 card | 105.92 (101.46-109.50) | 27.6 GB |
+| the package, two other cards | **26.55** (25.15-26.56) | 17.1 GB |
+| 121 GB of RAM (for comparison), ComfyUI, one card | 19.2-19.6 | nothing |
+
+ComfyUI's best on these three cards is one card: with the text encoder on another card both models stay loaded, and
+their copies compete for the same RAM. With two other cards the package at 32 GB of RAM ran as fast as ComfyUI with
+121 GB. One card has room for the 15 GB needed at every step and about 9 GB of the weights that come back at each
+switch; the second card holds another 24 GB of those. A few rows had one image of 100-160 s (ComfyUI alone and the
+package alike), a stall I have not explained; the medians leave it out.
 
 ## Without CUDA P2P
 
@@ -116,36 +264,14 @@ faster one; before that change it ran at 1.01 it/s.
 - **Quantized models.** The copies for model switches first left out H3's int8 weights (their scales are made at
   load, not read from the file); counted by their codes, the cached share went from 4.8 to 32 GB.
 
-## An AMD Radeon beside an RTX 3090
-
-A second machine: Ryzen 9 3900X, MSI MPG B550 GAMING PLUS, 32 GB of RAM, Samsung 980 PRO NVMe; the Radeon RX 6800 XT
-16 GB in the CPU's x16 slot (PCIe 4.0 x16), the RTX 3090 behind the chipset (PCIe 3.0 x4, power limit 250 W); NVIDIA's
-closed 580.178.04 with VRAMShare's `nvidia-drm` and VRAMShare's park library; version 0.2.0 of this package. In this
-slot everything that goes into the 3090, from RAM, disk or the Radeon, is capped at about 3 GB/s.
-
-| Into the RTX 3090 | GB/s |
-|---|---|
-| the Radeon writing (VRAMShare's `nvidia-drm`) | 2.9 |
-| the 3090 reading the Radeon (NVIDIA's own `nvidia-drm`) | 0.6 |
-| pinned system RAM | 2.7 |
-
-MiniMax H3 as above; seconds per image after the first; images identical:
-
-| | ComfyUI alone | The Radeon holding the rest |
-|---|---|---|
-| 24 GB of RAM | 38.08 / 38.17 | 39.35 / 39.16 (3 % slower) |
-| 16 GB of RAM | 42.61 / 42.63, 9.8 GB read from disk per image | **39.45 / 39.16**, nothing read (8 % faster) |
-| 24 GB, a new prompt each image | 58.22 / 58.44 | 58.37 / 58.22 (level) |
-| 16 GB, a new prompt each image | 62.87 / 62.73, 63 GB read per image | **57.91 / 58.19**, 49 GB read (8 % faster) |
-
-The Radeon holds the 15.2 GB copied in at every step; the 16 GB card has no room for copies for model switches.
-
 ## Not tested
 
-- Two AMD Radeon cards (ROCm); a Radeon beside an NVIDIA card in the CPU slot (the common layout).
+- Two AMD Radeon cards (ROCm).
+- A Radeon and an NVIDIA card both on the CPU's lanes. VRAMShare's copy test on a reader's AM5 board measured the
+  NVIDIA card reading the Radeon at 13 GB/s, as fast as RAM, but ComfyUI was not run there.
 - NVIDIA's own driver itself; CUDA P2P was switched off through VRAMShare's layer instead.
 - Cards other than the RTX 3090, a working card smaller than 24 GB (only simulated), and video models.
 - ComfyUI versions other than v0.49.0.
-- Long runs: the longest here was 4 images per row, about 45 rows in all.
+- Long runs: the longest here was 6 images per row, about 80 rows in all.
 - The cold start: the first image of a row took 0-10 s longer than without the package, twice 22-23 s longer (32 GB
   of RAM) and once 67 s longer (32 GB, two cards; not explained, not seen again).
