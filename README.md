@@ -6,14 +6,14 @@ Radeon's or an Intel Arc's too**, which ComfyUI cannot use at all next to an NVI
 too: ComfyUI on a Radeon, an NVIDIA card holding the rest. ComfyUI still runs on one card, and nothing in your
 workflows changes.
 
-- **What you get:** fewer disk reads, and faster images, when your RAM is too small for the model. How much depends
-  on which card sits in which slot, and on your disk. On my RTX 3090 + Radeon RX 6800 XT with the 3090 in a slow PCIe
-  3.0 x4 slot: 7-12 % with a fast NVMe, 1.2-1.4x with a disk as slow as a SATA SSD. With both cards in slots wired to
-  the CPU (another board): 4.0x with 12 GB of RAM, 3.2x with 8 GB, 1.5x with 16 GB, 1.2x with a new prompt for each
-  image. ComfyUI on the Radeon with the 3090 holding: level, 1.07x with a new prompt for each image (the Radeon
-  computes slowly, so the copies cost it little). With the 3090 in the fast slot and
-  the Radeon behind the chipset (the usual layout), the Radeon is too slow to help, and the package leaves ComfyUI as
-  it is. On three RTX 3090s in faster slots: 1.4-2.3x. With enough RAM it is no faster than RAM.
+- **What you get:** fewer disk reads, and faster images, when your RAM is too small for the model. How much depends on
+  which card sits in which slot, and on your disk. On my RTX 3090 + Radeon RX 6800 XT with the 3090 in a slow PCIe 3.0
+  x4 slot: 7-12 % with a fast NVMe, 1.2-1.4x with a disk as slow as a SATA SSD. With both cards in slots wired to the
+  CPU (another board): 4.0x with 12 GB of RAM, 3.2x with 8 GB, 1.5x with 16 GB, 1.2x with a new prompt for each image.
+  ComfyUI on the Radeon with the 3090 holding: level with a model that nearly fits (the Radeon computes slowly, so the
+  copies cost it little), 1.9x with one that fits neither the Radeon nor RAM (MiniMax H3). With the 3090 in the fast
+  slot and the Radeon behind the chipset (the usual layout), the Radeon is too slow to help, and the package leaves
+  ComfyUI as it is. On three RTX 3090s in faster slots: 1.4-2.3x. With enough RAM it is no faster than RAM.
 - **Who it is for:** ComfyUI on Linux, models that do not fit your card, not enough RAM to hold the rest, and a second
   card with free memory: an AMD Radeon or an Intel Arc card beside your NVIDIA card (through
   [VRAMShare](https://github.com/Cinderella-Man/vramshare)), or more NVIDIA cards.
@@ -79,17 +79,22 @@ disk 88 % busy, against 1.7 GB/s for its large reads; the drive's top through it
 unencrypted disk ComfyUI alone reads faster, and the gains get smaller. 0.3.0 (without the model-switch copies on the
 Radeon) gave 12.0, 16.0, 16.2, 17.0, 49.7 and 41.8 s in the rows above: [results](docs/results.md).
 
-**ComfyUI on the Radeon, the 3090 holding** (the same board; ComfyUI on ROCm 7.14; Qwen Image 2.1 bf16 with its int8
-text encoder, 10 steps at 1024x1024). ComfyUI on a Radeon cannot use the 3090 either, so ComfyUI alone is its best:
+**ComfyUI on the Radeon, the 3090 holding** (the same board; ComfyUI on ROCm 7.14; 10 steps at 1024x1024). ComfyUI on
+a Radeon cannot use the 3090 either, so ComfyUI alone is its best:
 
 | Your machine | ComfyUI alone on the Radeon | With the 3090 holding |
 |---|---|---|
-| 16 GB of RAM | 64.2 s | 64.3 s (level) |
-| 8 GB of RAM | 64.3-66.1 s | 64.3-64.7 s (level) |
-| 16 GB of RAM, a new prompt for each image | 66.3 s, 11 GB read from disk per image | **62-65 s** (1.07x faster), nothing read |
+| Qwen Image 2.1 (bf16, 24 GB with its text encoder), 16 GB of RAM | 64.2 s | 64.3 s (level) |
+| Qwen Image 2.1, 8 GB of RAM | 64.3-66.1 s | 64.3-64.7 s (level) |
+| Qwen Image 2.1, 16 GB of RAM, a new prompt for each image | 66.3 s, 11 GB read from disk per image | **62-65 s** (1.07x faster), nothing read |
+| **MiniMax H3 int8 (34 GB + 27 GB), 16 GB of RAM** | 104 s, 162 GB read from disk per image | **55.2 s** (1.9x faster), 3 GB read |
+| MiniMax H3 int8, all 121 GB of RAM | 54.2 s | not measured |
 
-The Radeon takes 6 s for each step of this model, so the copies are a small part of its time, and with 8 GB of RAM its
-own 16 GB nearly hold the rest. A model that fits neither would gain more (not tested yet).
+Qwen Image nearly fits: the Radeon takes 6 s for each of its steps, so the copies are a small part of its time, and
+with 8 GB of RAM its own 16 GB nearly hold the rest. MiniMax H3 fits neither the Radeon nor 16 GB of RAM: ComfyUI alone
+reads it from the disk again at every step, and with the 3090 holding 23.5 GB of it, 16 GB of RAM is as fast as all of
+the machine's 121 GB. H3 runs on a Radeon from 0.4.1 on: before, ComfyUI on ROCm failed with it, with or without this
+package, and the package now works around both causes ([below](#comfyui-on-the-radeon-with-a-big-model)).
 
 **Three cards** (the same board, a second RTX 3090 behind the chipset shown to ComfyUI too): 11.9 s with 12 GB of RAM
 and 11.6 s with 16 GB, level with the Radeon alone; with a new prompt for each image and 32 GB of RAM, 18.9 s against
@@ -140,8 +145,12 @@ What does not get faster:
 
 - **Two or more NVIDIA cards: partly.** ComfyUI-MultiGPU's DisTorch2 keeps part of a model on a second NVIDIA card and
   copies it in layer by layer, the same idea, for models loaded through its own loader nodes (the project is archived
-  since September 2026). I have not measured it against this package. ComfyUI itself can move a whole text encoder or
-  VAE to another card (above), or run a copy of the model on each card for speed.
+  since September 2026). On my two RTX 3090s it splits a model only with ComfyUI's legacy loader: with ComfyUI's dynamic
+  VRAM, the default, it leaves the working card to ComfyUI and puts nothing on the other. There, MiniMax H3 with all 121
+  GB of RAM took 54-55 s per image, against 11.6 s for ComfyUI alone and 11.9 s with this package (its donor was the
+  card behind the chipset; a donor on the CPU's lanes not tested;
+  [report](reports/ryzen9-5900x_gigabyte-x570-aorus-ultra_rtx3090_rtx3090-chipset.md)). ComfyUI itself can move a whole
+  text encoder or VAE to another card (above), or run a copy of the model on each card for speed.
 - **An NVIDIA card with an AMD Radeon: no plugin I could find.** A ComfyUI that runs on NVIDIA's CUDA sees only NVIDIA
   cards, and every multi-GPU plugin uses the cards ComfyUI sees. A second ComfyUI on the Radeon (ROCm) can make whole
   images on its own, but it cannot hold anything for the NVIDIA card.
@@ -150,10 +159,10 @@ What does not get faster:
 
 | Your cards | This package |
 |---|---|
-| NVIDIA cards with CUDA P2P: two Tesla V100s, or GeForce cards on [the P2P guide](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus)'s patched driver | **works** as it is: three RTX 3090s (patched driver 620.73.04) |
+| NVIDIA cards with CUDA P2P: two Tesla V100s, or GeForce cards on [the P2P guide](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus)'s patched driver | **works** as it is: two and three RTX 3090s, also with one behind the board's chipset (patched driver 620.73.04) |
 | GeForce cards on NVIDIA's own driver, cards of different generations, any two cards on an Intel Core CPU | **works through VRAMShare's CUDA layer** ([below](#cards-without-cuda-p2p)). Tested by switching CUDA P2P off on my machine, not yet on NVIDIA's own driver |
 | Two or more AMD Radeon cards (ROCm) | written for, **not tested**. ROCm lets Radeons reach each other directly when Resizable BAR is on |
-| An NVIDIA card and an AMD Radeon card | **works through VRAMShare** ([below](#an-amd-radeon-beside-an-nvidia-card)), ComfyUI on either card: RTX 3090 with Radeon RX 6800 XT |
+| An NVIDIA card and an AMD Radeon card | **works through VRAMShare** ([below](#an-amd-radeon-beside-an-nvidia-card)), ComfyUI on either card: RTX 3090 with Radeon RX 6800 XT, also two RTX 3090s holding for the Radeon; images and video |
 | An NVIDIA card and an Intel Arc B-series card (Arc B580, B570, Arc Pro B50 / B60) | **works through VRAMShare** ([below](#an-intel-arc-card-beside-an-nvidia-card)): Tesla P100 with Arc B580, about level in speed there |
 | One card | does nothing |
 
@@ -175,7 +184,7 @@ git clone https://github.com/Cinderella-Man/ComfyUI-GPU-Offload
 Then restart ComfyUI. Expected in ComfyUI's log:
 
 ```
-ComfyUI-GPU-Offload 0.3.1: on; what does not fit the card goes to the other cards, 1024 MB kept free on each
+ComfyUI-GPU-Offload 0.4.1: on; what does not fit the card goes to the other cards, 1024 MB kept free on each
 ```
 
 The first time a model does not fit the card, one line per other card follows, with its speed and system RAM's:
@@ -184,7 +193,9 @@ The first time a model does not fit the card, one line per other card follows, w
 ComfyUI-GPU-Offload: cuda:2 NVIDIA GeForce RTX 3090 -> cuda:0 at 13.3 GB/s, system RAM 13.4 GB/s
 ```
 
-A card much slower than system RAM has no direct path to the working card, or sits in a slow slot.
+A card much slower than system RAM has no direct path to the working card, or sits in a slow slot. Below 0.8 times
+system RAM's speed the line says so. Such a card holds only the copies for model switches, which would otherwise be
+read from the disk again. It holds what is copied in at every step only for a model file on a hard disk.
 
 ComfyUI runs on its first card. To pick another, start it with `--default-device 1` (not `--cuda-device 1`, which
 hides the other cards from ComfyUI and from this package). Every other card is used for storage, and keeps working
@@ -203,7 +214,8 @@ Environment variables, read when ComfyUI starts:
 | `GPU_OFFLOAD_AMD=<folder>` | also use an AMD Radeon card or an Intel Arc card, through VRAMShare's park library ([below](#an-amd-radeon-beside-an-nvidia-card)) |
 | `GPU_OFFLOAD_RAM_FIRST=1` or `=0` | with an AMD Radeon: system RAM first and the Radeon for the rest (`1`), or the Radeon first (`0`); by default RAM first, the Radeon first for a model file on a SATA disk or a hard disk ([below](#an-amd-radeon-beside-an-nvidia-card)) |
 | `GPU_OFFLOAD_AMD_WAIT=1` or `=0` | with an AMD Radeon: ComfyUI waits for each copy from it (`1`), or queues it (`0`); by default the package picks one every 5 s ([below](#an-amd-radeon-beside-an-nvidia-card)) |
-| `VRAMSHARE_PARK_NVIDIA=1` | ComfyUI on a Radeon: which NVIDIA card holds the rest, by CUDA's numbering; default the first |
+| `VRAMSHARE_PARK_NVIDIA=1` or `=0,1` | ComfyUI on a Radeon: which NVIDIA cards hold the rest, as `nvidia-smi` numbers them; default every NVIDIA card |
+| `GPU_OFFLOAD_ROCM_FIXES=0` | ComfyUI on a Radeon: leave the open-file limit and int8 matmuls as they are ([why](#comfyui-on-the-radeon-with-a-big-model)) |
 
 `http://127.0.0.1:8188/gpu-offload/stats` (ComfyUI's own address) shows what is kept on which card.
 
@@ -280,7 +292,8 @@ model switches; an older one keeps only the weights needed at every step. Its me
 everything (`/gpu-offload/free`). With ComfyUI's legacy
 loader the Radeon is not used.
 
-**ComfyUI on the Radeon** (ROCm 7.14 or later, where ComfyUI's dynamic VRAM works on AMD cards): the NVIDIA card holds
+**ComfyUI on the Radeon** (ROCm 7.14 or later, where ComfyUI's dynamic VRAM works on AMD cards; with ComfyUI's legacy
+loader, on older ROCm or with `--disable-dynamic-vram`, the package does nothing and says so): the NVIDIA card holds
 what does not fit, and it writes each weight into the Radeon. The same VRAMShare setup as above, the same start:
 
 ```bash
@@ -293,7 +306,37 @@ Expected in the log, the first time a model does not fit:
 ComfyUI-GPU-Offload: through VRAMShare: NVIDIA GeForce RTX 3090 (it writes into the working card) -> cuda:0 at 13.0 GB/s, system RAM 14.0 GB/s
 ```
 
-With two NVIDIA cards, `VRAMSHARE_PARK_NVIDIA=1` picks the second.
+With two NVIDIA cards both hold what does not fit, each timed on its own (one log line each); a card that copies
+into the Radeon much slower than system RAM (one behind the chipset) holds nothing unless the model file is on a hard
+disk. `VRAMSHARE_PARK_NVIDIA=1` uses only the second one. Each NVIDIA card takes 192 MiB of the
+Radeon's memory for its landing buffer.
+
+### ComfyUI on the Radeon with a big model
+
+Two things outside this package stopped ComfyUI on ROCm with a model much bigger than the Radeon (MiniMax H3 int8 on an
+RX 6800 XT with ROCm 7.14), with or without it. From 0.4.1 on, when ComfyUI runs on ROCm, the package works around both
+and says so in the log:
+
+- **"Out of memory" with gigabytes of the card free.** ROCm keeps an open file for each memory allocation, and with
+  ComfyUI's dynamic VRAM H3 needed 1,240 of them; past the usual limit of 1,024 every further allocation failed. The
+  package raises ComfyUI's own limit to the system's maximum (as `ulimit -n` would before starting ComfyUI):
+
+  ```
+  ComfyUI-GPU-Offload: open-file limit raised from 1024 to 524288 (ROCm keeps one per memory allocation; a big model passes 1,024; GPU_OFFLOAD_ROCM_FIXES=0 leaves it)
+  ```
+
+- **`HIPBLAS_STATUS_INVALID_VALUE` at the first step of an int8 model.** ComfyUI computes with int8 weights on every
+  AMD card, through a matmul that ROCm has only in hipBLASLt, and ROCm 7.14's hipBLASLt has no kernels for RX 6000
+  cards (RDNA2). The package tries that matmul once on the card; where it fails, ComfyUI dequantizes the int8 weights
+  instead, as it already does for int8 text encoders. The images are as ComfyUI's own (within ROCm's run-to-run
+  differences); the step is slower than an int8 matmul would be, on a card that cannot do one.
+
+  ```
+  ComfyUI-GPU-Offload: int8 matmuls fail on AMD Radeon RX 6800 XT (...): ComfyUI dequantizes int8 weights there instead (GPU_OFFLOAD_ROCM_FIXES=0 leaves it)
+  ```
+
+`GPU_OFFLOAD_ROCM_FIXES=0` leaves both as they are. ComfyUI without this package, on a single Radeon, still fails with
+such a model.
 
 ## An Intel Arc card beside an NVIDIA card
 

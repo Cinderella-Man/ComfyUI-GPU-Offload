@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.1 (2026-12-18)
+
+- **ComfyUI on a Radeon runs a model much bigger than the card**, and an NVIDIA card holding the rest makes it 1.9x
+  faster: MiniMax H3 int8 on an RX 6800 XT with an RTX 3090, 16 GB of RAM, 55 s per image against 104 s for ComfyUI
+  alone (which reads 162 GB from the disk for each image), as fast as with 121 GB of RAM. Two things outside this
+  package stopped ComfyUI on ROCm with such a model, and when ComfyUI runs on ROCm the package now works around both:
+  ROCm keeps an open file per memory allocation, and past the usual limit of 1,024 every allocation failed as "out of
+  memory" (the limit is raised to the system's maximum); ComfyUI's int8 matmuls need hipBLASLt, which ROCm 7.14 has
+  without RX 6000 kernels (the card is asked once, and where it fails ComfyUI dequantizes int8 weights instead).
+  `GPU_OFFLOAD_ROCM_FIXES=0` leaves both.
+- **ComfyUI on a Radeon parks on every NVIDIA card**, not only the first (VRAMShare's park library from 2026-12-18
+  evening on: one copy of it per NVIDIA card). `VRAMSHARE_PARK_NVIDIA=1` or `=0,1` picks cards.
+- The cards held through VRAMShare are a list inside the package (one for a Radeon or an Arc card beside an NVIDIA
+  card, one per NVIDIA card under ROCm); stats: `park_live_gb` per card.
+- **The log said a slow NVIDIA card was not used, and it was.** An NVIDIA card that copies into the working card
+  slower than system RAM (one behind the chipset) takes none of the weights copied in at every step, but it still holds
+  the copies for model switches. The log line said "ComfyUI keeps what does not fit, as without this package". Both
+  lines now say what such a card holds. With a chipset RTX 3090 beside the working one, 16 GB of RAM: 14.5 s per image
+  against 17.2 s for ComfyUI alone, nothing read from the disk.
+- With ComfyUI's legacy loader (ROCm before 7.14, or `--disable-dynamic-vram`) and no second card of ComfyUI's own,
+  the package said "on" and did nothing: the card held through VRAMShare cannot hold the legacy loader's weights. It
+  now says so and steps aside.
+- Measured and written down: video (MiniMax H3, 3 s clips: 1.07-1.12x with the Radeon holding, every frame identical),
+  an RTX 3090 behind the chipset as the working card (1.17-1.9x with the Radeon holding), two RTX 3090s with one behind
+  the chipset (1.19-1.4x), and ComfyUI-MultiGPU's DisTorch2 on the same two cards (it splits a model only with
+  ComfyUI's legacy loader; 54-55 s per image there against 11.6 s for ComfyUI alone). New reports in `reports/`.
+
 ## 0.4.0 (2026-12-18)
 
 - **ComfyUI on an AMD Radeon, an NVIDIA card holding what does not fit** (ROCm 7.14 or later; VRAMShare's park library

@@ -21,7 +21,8 @@ Settings (environment variables, read once when ComfyUI starts):
                                hard disk; =0 uses it anyway
   GPU_OFFLOAD_AMD=<folder>     also use an AMD Radeon or an Intel Arc card beside an NVIDIA one, through VRAMShare's
                                park library (the folder of vramshare_park.py and libvramshare_park.so; VRAMShare's AMD
-                               or Arc page first)
+                               or Arc page first). With ComfyUI on an AMD card (ROCm): the NVIDIA cards beside it, all
+                               of them (VRAMSHARE_PARK_NVIDIA=1 or =0,1: those, as nvidia-smi numbers them)
   GPU_OFFLOAD_AMD_PUSH=0       the NVIDIA card reads the Radeon instead of the Radeon writing (slower across a chipset)
   GPU_OFFLOAD_AMD_WAIT=1/0     ComfyUI's thread waits for each of the other vendor's card's copies (1), or queues them
                                and goes on (0). Default: it waits while it has time to spare, and stops waiting while
@@ -42,7 +43,7 @@ import weakref
 
 import torch
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
@@ -50,10 +51,50 @@ NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 
 DEFAULT_SUBSETS = ("weights", "weights-fast")
-TAG = "_gpu_offload"            # attribute on a buffer kept on another card: the card it is on (AMD for the Radeon)
-AMD = "amd"                   # the Radeon held through VRAMShare's park library, in the list of cards
+TAG = "_gpu_offload"            # attribute on a buffer kept on another card: the card it is on (torch.device, ParkCard)
 FILL_TAG = "_gpu_offload_fill"  # attribute on a model weight: its cached copy on another card
 HARD_DISK = ", a hard disk"      # the end of _slow_disk()'s answer for a rotating disk
+
+
+class ParkCard:
+    """A card held through VRAMShare's park library, in the list of cards beside torch.devices: an AMD (or Intel Arc)
+    card beside an NVIDIA working card, or, with ComfyUI on an AMD card (ROCm), an NVIDIA card (one each)."""
+
+    def __init__(self, park, label):
+        self.park = park
+        self.label = label          # its name in the stats: "amd", or "nvidia<n>" under ROCm
+        self.sysfs = None           # an AMD card's /sys/class/drm/cardN/device
+        self.cap = None             # bytes of its video memory free when it was set up: the most this package takes
+        self.gbps = None            # its speed into the working card, measured at setup
+
+    def __str__(self):
+        return self.label
+
+    __repr__ = __str__
+
+
+def _is_park(d):
+    return isinstance(d, ParkCard)
+
+
+def _nvidia_indices():
+    """The NVIDIA cards a program on an AMD card can park on, numbered as nvidia-smi does (PCI order): those of
+    VRAMSHARE_PARK_NVIDIA (one, or a list), else every NVIDIA graphics card on the PCI bus."""
+    want = os.environ.get("VRAMSHARE_PARK_NVIDIA", "").strip()
+    if want:
+        return [int(x) for x in want.replace(" ", "").split(",") if x != ""]
+    n = 0
+    for dev in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        try:
+            if open(dev + "/vendor").read().strip() == "0x10de" and \
+                    open(dev + "/class").read().strip()[:6] in ("0x0300", "0x0302"):
+                n += 1
+        except OSError:
+            pass
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None:
+        n = min(n, len([x for x in vis.split(",") if x.strip() != ""]))
+    return list(range(n))
 
 
 def _env_list(name):
@@ -227,37 +268,43 @@ class GPUOffload:
         self.ram_gbps = None
         self.entries = []            # [weakref(module), subset, nbytes, device]: buffers on other cards, oldest first
         self.kept = {}               # str(device) -> bytes of those buffers
-        self.fills = []              # [weakref(weight), nbytes, device, AMD pointer or 0]: cached refills, oldest first
+        self.fills = []              # [weakref(weight), nbytes, device, park address or 0]: cached refills, oldest first
         self.filled = {}             # str(device) -> bytes of cached refills
         self.uses = {}               # id(weight) -> [weakref(weight), how many times it was refilled]
         self.paths = {}              # copy path -> [calls, bytes]: where the copies into the card came from
         self.pokes = {}              # device index -> [tensor, last poke time]
         self.amd_dir = os.environ.get("GPU_OFFLOAD_AMD", "").strip()
         self.amd_push_wanted = os.environ.get("GPU_OFFLOAD_AMD_PUSH", "1") != "0"
-        self.park = None             # vramshare_park.Park when an AMD card is used (NvPark: an NVIDIA card, ROCm)
-        self.reverse = False         # ComfyUI on an AMD card, the other card an NVIDIA card
-        self.amd_sysfs = None        # its /sys/class/drm/cardN/device
-        self.amd_cap = None          # bytes of its video memory free when it was set up: the most this package takes
+        self.parks = []              # ParkCards: cards held through VRAMShare's park library
+        self.reverse = False         # ComfyUI on an AMD card, the other cards NVIDIA cards
         w = os.environ.get("GPU_OFFLOAD_AMD_WAIT", "").strip()
         self.amd_wait_set = None if w == "" else w != "0"
         self.amd_wait = False        # the current choice (the first image reads the model file: not waiting)
-        self.win = [time.perf_counter(), 0, 0.0]   # since: bytes from the park card, seconds reading the model file
+        self.win = [time.perf_counter(), 0.0, 0.0]  # since: seconds of copies from park cards, of reading the model file
         self.counts = {"kept": 0, "to_ram": 0, "dropped": 0, "skipped_writable": 0, "pokes": 0,
                        "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0, "ram_first_pinned": 0,
                        "slow_card_skipped": 0, "refills_evicted_for_hotter": 0, "pin_alloc_retries": 0,
                        "park_fetches_waited": 0, "park_fetches_queued": 0, "park_wait_switches": 0,
                        "refills_moved_faster": 0}
-        self.early_park = None       # ROCm: the NVIDIA card's park library, set up when ComfyUI starts (below)
+        self.early_parks = []        # ROCm: the NVIDIA cards' park libraries, set up when ComfyUI starts (below)
         if self.amd_dir and getattr(torch.version, "hip", None):
-            # Its landing buffer lives in the AMD card's video memory, which ComfyUI fills with the model before the
+            # Their landing buffers live in the AMD card's video memory, which ComfyUI fills with the model before the
             # first weight that does not fit comes here: made now, while the card is still empty.
             try:
                 if os.path.isdir(self.amd_dir) and self.amd_dir not in sys.path:
                     sys.path.insert(0, self.amd_dir)
                 from vramshare_park import NvPark
-                self.early_park = NvPark(mm.get_torch_device())
             except Exception as e:
-                log.warning("ComfyUI-GPU-Offload: the NVIDIA card is not used (%s)", e)
+                log.warning("ComfyUI-GPU-Offload: the NVIDIA cards are not used (%s)", e)
+                NvPark = None
+            for i in (_nvidia_indices() if NvPark is not None else []):
+                try:
+                    self.early_parks.append(NvPark(mm.get_torch_device(), nvidia_index=i))
+                except TypeError:            # a park library from before 2026-12-18: one NVIDIA card
+                    self.early_parks.append(NvPark(mm.get_torch_device()))
+                    break
+                except Exception as e:
+                    log.warning("ComfyUI-GPU-Offload: NVIDIA card %d is not used (%s)", i, e)
 
     # ---- which cards, how fast ------------------------------------------------------------------------------
     def _copy_gbps(self, src, dst_dev, n=6):
@@ -320,80 +367,93 @@ class GPUOffload:
             self.pokes[d.index] = [torch.zeros(1, device=d), 0.0]
             out.append((d, gbps))
         if self.amd_dir:
-            amd = self._setup_amd(work)
-            if amd is not None:
-                out.append((AMD, amd))
+            out += self._setup_parks(work)
         out.sort(key=lambda x: -x[1])
         for d, gbps in out:
             note = ""
             if self.ram_gbps and gbps < 0.8 * self.ram_gbps:
+                # A slow NVIDIA card still holds the copies for model switches (they would be disk reads); a slow
+                # park card only for a model file on a hard disk (_park_fills).
                 note = (" (slower than system RAM: used only for a model file on a hard disk, or with "
-                        "GPU_OFFLOAD_RAM_FIRST=0)")
+                        "GPU_OFFLOAD_RAM_FIRST=0)" if _is_park(d) else
+                        " (slower than system RAM: holds the copies for model switches; what is copied in at every "
+                        "step only for a model file on a hard disk, or with GPU_OFFLOAD_RAM_FIRST=0)")
             log.info("ComfyUI-GPU-Offload: %s %s -> %s at %.1f GB/s, system RAM %.1f GB/s%s",
-                     ("through VRAMShare:" if d == AMD else d), self._name(d), work, gbps, self.ram_gbps or 0, note)
+                     ("through VRAMShare:" if _is_park(d) else d), self._name(d), work, gbps, self.ram_gbps or 0, note)
         if not out:
             log.warning("ComfyUI-GPU-Offload: no other card to use; ComfyUI keeps using system RAM")
         return out
 
     def _name(self, d):
-        if d == AMD:
-            return self.park.card + (" (it writes into the working card)" if self.park.push else "")
+        if _is_park(d):
+            return d.park.card + (" (it writes into the working card)" if d.park.push else "")
         return torch.cuda.get_device_name(d)
 
-    def _setup_amd(self, work):
-        """A card of the other vendor through VRAMShare's park library. ComfyUI on an NVIDIA card: an AMD (or Intel
-        Arc) card, whose memory appears as memory of the working card. ComfyUI on an AMD card (ROCm): an NVIDIA card,
-        whose buffers are placeholders the library copies from (the NVIDIA card writes into the AMD card)."""
+    def _setup_parks(self, work):
+        """Cards of the other vendor through VRAMShare's park library, [(ParkCard, GB/s)]. ComfyUI on an NVIDIA card:
+        an AMD (or Intel Arc) card, whose memory appears as memory of the working card. ComfyUI on an AMD card (ROCm):
+        the NVIDIA cards, whose buffers are placeholders the library copies from (each NVIDIA card writes into the
+        AMD card)."""
         self.reverse = getattr(torch.version, "hip", None) is not None
-        try:
-            if os.path.isdir(self.amd_dir) and self.amd_dir not in sys.path:
-                sys.path.insert(0, self.amd_dir)
-            if self.reverse:
-                if self.early_park is None:
-                    return None                   # said when ComfyUI started
-                self.park = self.early_park
-            else:
+        if self.reverse:
+            cards = [ParkCard(pk, "nvidia%d" % getattr(pk, "index", i)) for i, pk in enumerate(self.early_parks)]
+        else:
+            try:
+                if os.path.isdir(self.amd_dir) and self.amd_dir not in sys.path:
+                    sys.path.insert(0, self.amd_dir)
                 from vramshare_park import Park
-                self.park = Park(work)
-        except Exception as e:
-            log.warning("ComfyUI-GPU-Offload: the %s card is not used (%s)", "NVIDIA" if self.reverse else "AMD", e)
-            return None
+                cards = [ParkCard(Park(work), "amd")]
+            except Exception as e:
+                log.warning("ComfyUI-GPU-Offload: the AMD card is not used (%s)", e)
+                return []
+        out = []
+        for c in cards:
+            gbps = self._setup_park(c, work)
+            if gbps is not None:
+                c.gbps = gbps
+                self.parks.append(c)
+                out.append((c, gbps))
+        return out
+
+    def _setup_park(self, c, work):
+        """Sets one park card up and times it into the working card; its GB/s, or None when it is not used."""
+        park = c.park
         if self.amd_push_wanted and not self.reverse:
             try:
-                self.park.enable_push()
+                park.enable_push()
             except Exception as e:
                 log.info("ComfyUI-GPU-Offload: the working card reads the AMD card (no push: %s)", e)
         for dev in ([] if self.reverse else glob.glob("/sys/class/drm/card*/device")):
             try:
                 if open(dev + "/vendor").read().strip() == "0x1002" and os.path.exists(dev + "/mem_info_vram_total"):
-                    self.amd_sysfs = dev
+                    c.sysfs = dev
                     break
             except OSError:
                 pass
         # Its video memory only. When it is full, amdgpu puts new memory in system RAM without an error (an RX 6800 XT
         # held 15 of its 16 GiB, then 0.3.1 put about 40 GB of model-switch copies in system RAM this way): never more
         # than what was free at the start, whatever the park library allows.
-        self.amd_cap = self._amd_vram_free()
+        c.cap = self._park_vram_free(c)
         try:
             size = 64 * 2**20
-            src = self.park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
-            setattr(src, TAG, AMD)
+            src = park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
+            setattr(src, TAG, c)
             pattern = torch.randint(0, 255, (size,), dtype=torch.uint8, device=work)
             if self.reverse:
-                self.park.store(src, pattern)
+                park.store(src, pattern)
             else:
                 src.copy_(pattern)
             torch.cuda.synchronize(work)
             dst = torch.empty(size, dtype=torch.uint8, device=work)
             s = torch.cuda.Stream(device=work)
-            if self.park.push:
+            if park.push:
                 # enable_push() succeeds even where the AMD card cannot write into the NVIDIA card (NVIDIA's own
                 # nvidia-drm): only the first copy shows it. Then the working card reads the AMD card instead.
                 try:
                     self._amd_copy(dst, src, size, s)
                     s.synchronize()
                 except Exception as e:
-                    self.park.push = False
+                    park.push = False
                     log.info("ComfyUI-GPU-Offload: the working card reads the %s card (it cannot write: %s)",
                              self._other_vendor(), e)
             for _ in range(3):
@@ -405,42 +465,44 @@ class GPUOffload:
             s.synchronize()
             gbps = 6 * size / (time.perf_counter() - t0) / 1e9
             if not torch.equal(dst, pattern):
-                log.warning("ComfyUI-GPU-Offload: the %s card is not used: its test copy came out wrong",
-                            self._other_vendor())
+                log.warning("ComfyUI-GPU-Offload: the %s card %s is not used: its test copy came out wrong",
+                            self._other_vendor(), park.card)
                 return None
-            self.park.free(src) if getattr(self.park, "can_free", False) else None
+            park.free(src) if getattr(park, "can_free", False) else None
         except Exception as e:
-            log.warning("ComfyUI-GPU-Offload: the %s card is not used (%s)", self._other_vendor(), e)
+            log.warning("ComfyUI-GPU-Offload: the %s card %s is not used (%s)", self._other_vendor(),
+                        getattr(park, "card", ""), e)
             return None
         # Its memory is made ahead, in the background (~90 ms per GiB): with copies for model switches the package
         # fills the card anyway, and the first image then does not wait for each piece.
-        if self.refills_on and self.amd_cap and hasattr(self.park, "reserve"):
+        if self.refills_on and c.cap and hasattr(park, "reserve"):
             try:
-                self.park.reserve(max(0, self.amd_cap - self.reserve))
+                park.reserve(max(0, c.cap - self.reserve))
             except Exception as e:
-                log.info("ComfyUI-GPU-Offload: the AMD card's memory is made when needed (%s)", e)
+                log.info("ComfyUI-GPU-Offload: the %s card's memory is made when needed (%s)", self._other_vendor(), e)
         return gbps
 
-    def _amd_vram_free(self):
-        """Free video memory on the AMD card (every process counted): amdgpu's counters, else the park library's
-        (Vulkan's budget: an Intel Arc card); None if unknown."""
+    @staticmethod
+    def _park_vram_free(c):
+        """Free video memory on a park card (every process counted): amdgpu's counters, else the park library's
+        (Vulkan's budget: an Intel Arc card; the NVIDIA card's own count under ROCm); None if unknown."""
         try:
-            if self.amd_sysfs:
-                return int(open(self.amd_sysfs + "/mem_info_vram_total").read()) - \
-                    int(open(self.amd_sysfs + "/mem_info_vram_used").read())
-            return self.park.vram_free() if hasattr(self.park, "vram_free") else None
+            if c.sysfs:
+                return int(open(c.sysfs + "/mem_info_vram_total").read()) - \
+                    int(open(c.sysfs + "/mem_info_vram_used").read())
+            return c.park.vram_free() if hasattr(c.park, "vram_free") else None
         except Exception:
             return None
 
     def _to_other(self, dst, src, nbytes, stream):
         """dst (a buffer on another card) <- src (the working card's), after the work queued on `stream`."""
-        if self.reverse and getattr(dst, TAG, None) == AMD:
-            self.park.store(self.park.ptr(dst), src.reshape(-1).view(torch.uint8)[:nbytes], stream)
+        d = getattr(dst, TAG, None)
+        if self.reverse and _is_park(d):
+            d.park.store(d.park.ptr(dst), src.reshape(-1).view(torch.uint8)[:nbytes], stream)
         else:
             # Copies into an idle NVIDIA card run at its PCIe Gen1 speed too: a chipset 3090 took the first image's
             # 23 GB of model-switch copies at 0.26 GB/s (146 s for the first image against 62).
-            d = getattr(dst, TAG, None)
-            if d is not None and d != AMD:
+            if d is not None and not _is_park(d):
                 self.poke(d)
             self.rt.copy(dst, src, nbytes, stream)
 
@@ -449,46 +511,47 @@ class GPUOffload:
         return "NVIDIA" if self.reverse else "AMD"
 
     def _park_ptr(self, t):
-        return self.park.ptr(t) if self.reverse else t.data_ptr()
+        return getattr(t, TAG).park.ptr(t) if self.reverse else t.data_ptr()
 
     # Paths in which ComfyUI's thread reads the model file.
     FILE_PATHS = ("refill from file", "file -> RAM pin -> card", "first fill of a pin on another card (file)",
                   "file -> card (no pin)")
 
-    def _park_wait(self, nbytes):
+    def _park_wait(self, nbytes, c):
         """Whether ComfyUI's thread waits for this copy from the park card. Waiting holds the thread; not waiting
         queues the copy behind a wait on the card, which holds back other work sharing that stream's hardware
         channel. Measured, RTX 3090 + RX 6800 XT, MiniMax H3: waiting 4-6 % faster with 12-16 GB of RAM (the thread
         had time to spare), 15 % slower with 8 GB (the thread also read about 10 GB of the model file per image).
         So: every 5 s, the share of the time the thread would wait for these copies (bytes over the card's speed)
         plus the time it read the model file; below a half, wait."""
-        if self.amd_wait_set is not None or not getattr(self.park, "can_fetch_async", False):
+        if self.amd_wait_set is not None or not getattr(c.park, "can_fetch_async", False):
             return self.amd_wait_set if self.amd_wait_set is not None else True
         w = self.win
-        w[1] += nbytes
+        w[1] += nbytes / ((c.gbps or 10.0) * 1e9)
         now = time.perf_counter()
         if now - w[0] >= 5.0:
-            gbps = next((g for d, g in (self.devices or []) if d == AMD), None) or 10.0
-            busy = (w[1] / (gbps * 1e9) + w[2]) / (now - w[0])
+            busy = (w[1] + w[2]) / (now - w[0])
             wait = busy < 0.5
             if wait != self.amd_wait:
                 self.counts["park_wait_switches"] += 1
                 self.amd_wait = wait
-            self.win = [now, 0, 0.0]
+            self.win = [now, 0.0, 0.0]
         return self.amd_wait
 
     def _amd_copy(self, dst, src, nbytes, stream):
-        if self.park.push:
-            wait = self._park_wait(nbytes)
+        c = getattr(src, TAG)
+        park = c.park
+        if park.push:
+            wait = self._park_wait(nbytes, c)
             self.counts["park_fetches_waited" if wait else "park_fetches_queued"] += 1
             # the AMD card writes (or, under ROCm, the NVIDIA card), then a copy on `stream`
             # Under ROCm src is a placeholder: passed as its address (ComfyUI runs in inference mode, where a slice
             # forgets the placeholder it came from).
-            part = self.park.ptr(src) if self.reverse else src[:nbytes]
-            if hasattr(self.park, "can_fetch_async"):
-                self.park.fetch([dst[:nbytes]], [part], stream, wait=wait)
+            part = park.ptr(src) if self.reverse else src[:nbytes]
+            if hasattr(park, "can_fetch_async"):
+                park.fetch([dst[:nbytes]], [part], stream, wait=wait)
             else:                                 # a park library from before 2026-12-18: it always waits
-                self.park.fetch([dst[:nbytes]], [src[:nbytes]], stream)
+                park.fetch([dst[:nbytes]], [src[:nbytes]], stream)
         else:
             self.rt.copy(dst, src, nbytes, stream)                     # the working card reads the AMD card
 
@@ -506,18 +569,18 @@ class GPUOffload:
     # ---- room on the other cards ----------------------------------------------------------------------------
     def _room(self, d):
         """Bytes this package may still put on card d, its reserve (GPU_OFFLOAD_RESERVE_MB) already left free."""
-        if d == AMD:
+        if _is_park(d):
             try:
                 # Room in pieces the park library already made (made ahead, or got back from single frees) is video
                 # memory this package holds: no reserve on it. New pieces leave the reserve free, and never go
                 # beyond the video memory that was free at setup (amdgpu would hand system RAM out instead).
-                reserved = self.park.reserved()
-                live = self.park.live() if getattr(self.park, "can_free", False) else reserved
-                free = self._amd_vram_free()         # amdgpu's counters, or Vulkan's budget (an Intel Arc card)
+                reserved = d.park.reserved()
+                live = d.park.live() if getattr(d.park, "can_free", False) else reserved
+                free = self._park_vram_free(d)       # amdgpu's counters, or Vulkan's budget (an Intel Arc card)
                 if free is None:
                     return 0
-                if self.amd_cap is not None:
-                    free = min(free, self.amd_cap - reserved)
+                if d.cap is not None:
+                    free = min(free, d.cap - reserved)
                 return (reserved - live) + max(0, free - self.reserve)
             except Exception:
                 return 0
@@ -532,12 +595,13 @@ class GPUOffload:
                 busy.add(dev.index)
         return busy
 
-    def _pick(self, size, slowest_first=False, amd=True):
+    def _pick(self, size, slowest_first=False, park_ok=None):
+        """The first card (fastest first) with room for size bytes; a park card only when park_ok(card) says so."""
         busy = self._busy_devices()
         for d, _ in (reversed(self.devices) if slowest_first else self.devices):
-            if d == AMD and not amd:
+            if _is_park(d) and (park_ok is None or not park_ok(d)):
                 continue
-            if d != AMD and d.index in busy:
+            if not _is_park(d) and d.index in busy:
                 continue
             if self._room(d) >= size:
                 return d
@@ -548,14 +612,14 @@ class GPUOffload:
         once per model switch) before going to a slower card; a card much slower than RAM only when slow_ok."""
         busy = self._busy_devices()
         for d, gbps in self.devices:
-            if d != AMD and d.index in busy:
+            if not _is_park(d) and d.index in busy:
                 continue
             if not slow_ok and self._slow_card(d, gbps):
                 continue
             short = size - self._room(d)
             if short <= 0:
                 return d
-            if (d != AMD or self._amd_fills()) and self._drop_fills(short, device=d) > 0 \
+            if (not _is_park(d) or self._park_fills(d)) and self._drop_fills(short, device=d) > 0 \
                     and self._room(d) >= size:
                 return d
         return None
@@ -570,7 +634,7 @@ class GPUOffload:
                 self.kept[str(e[3])] -= e[2]
                 continue
             st = getattr(module, "_pin_state", None) or {}
-            if freed < size and e[3] != AMD and st is not requester_state and st.get("prompt_refs", 0) == 0:
+            if freed < size and not _is_park(e[3]) and st is not requester_state and st.get("prompt_refs", 0) == 0:
                 self._drop(module, e)
                 freed += e[2]
                 continue
@@ -583,16 +647,16 @@ class GPUOffload:
 
     def _drop_fills(self, size, device=None, below=None):
         """Cached refills give way to pins: a pin is used at every step, a refill only when a model comes back. The
-        least used go first (then the oldest); with `below`, only those used fewer times than that. On the AMD card
+        least used go first (then the oldest); with `below`, only those used fewer times than that. On a park card
         each one is given back with the park library's single free, once the copies using it are done."""
-        freed, amd_ptrs, drop = 0, [], set()
+        freed, amd_ptrs, drop = 0, [], set()         # amd_ptrs: (park card, address)
         alive = []
         for i, f in enumerate(self.fills):
             w = f[0]()
             if w is None:
                 self.filled[str(f[2])] -= f[1]
                 if f[3]:
-                    amd_ptrs.append(f[3])
+                    amd_ptrs.append((f[2], f[3]))
                 drop.add(i)
                 continue
             if device is None or f[2] == device:
@@ -608,15 +672,15 @@ class GPUOffload:
             freed += f[1]
             self.counts["refills_dropped"] += 1
             if f[3]:
-                amd_ptrs.append(f[3])
+                amd_ptrs.append((f[2], f[3]))
             drop.add(i)
         self.fills = [f for i, f in enumerate(self.fills) if i not in drop]
         if freed or amd_ptrs:
             self.mm.sync_all_offload_streams()
         if amd_ptrs:
             torch.cuda.synchronize(self.work)
-            for ptr in amd_ptrs:
-                self.park.free(ptr)
+            for c, ptr in amd_ptrs:
+                c.park.free(ptr)
         return freed
 
     def _uses(self, w, bump=True):
@@ -632,16 +696,16 @@ class GPUOffload:
             e[1] += 1
         return e[1]
 
-    def _amd_fills(self, key=None):
-        """The AMD card holds copies for model switches only when the park library gives single buffers back (they
+    def _park_fills(self, c, key=None):
+        """A park card holds copies for model switches only when the park library gives single buffers back (they
         must make way for pins), and not when it copies much slower than RAM (a Radeon behind a chipset) unless the
         model file is on a hard disk: there the disk or the page cache refills the card faster."""
-        if self.park is None or not getattr(self.park, "can_free", False) or not self.refills_on:
+        if not getattr(c.park, "can_free", False) or not self.refills_on:
             return False
-        gbps = next((g for d, g in (self.devices or []) if d == AMD), None)
+        gbps = c.gbps
         if gbps is None:
             return False
-        if self._slow_card(AMD, gbps):
+        if self._slow_card(c, gbps):
             path = _weight_file(key) if key is not None else None
             return bool(path) and (_slow_disk(path) or "").endswith(HARD_DISK)
         return True
@@ -670,7 +734,7 @@ class GPUOffload:
         # The cards that would take pins: a card much slower than RAM takes none (it may hold refills), so a Radeon
         # with a chipset NVIDIA card beside it is still "the AMD card alone" here.
         fast = [d for d, g in (self.devices or []) if not self._slow_card(d, g)] or [d for d, _ in (self.devices or [])]
-        if not fast or any(d != AMD for d in fast):
+        if not fast or any(not _is_park(d) for d in fast):
             return False
         path, disk = self._disk_for(module)
         first = disk is None
@@ -737,9 +801,14 @@ class GPUOffload:
             if d is None and not slow_ok and all(self._slow_card(c, g) for c, g in self.devices):
                 self.counts["slow_card_skipped"] += 1
                 if self.counts["slow_card_skipped"] == 1:
+                    # (Said "ComfyUI keeps what does not fit, as without this package" until 0.4.1, also when an
+                    # NVIDIA card held the copies for model switches: a chipset 3090 beside the working one took
+                    # 16 GB of RAM from 17.2 s per image to 14.5, nothing read from disk, under that line.)
                     log.info("ComfyUI-GPU-Offload: the other cards copy slower than system RAM and the model file "
-                             "is not on a hard disk: ComfyUI keeps what does not fit, as without this package "
-                             "(GPU_OFFLOAD_RAM_FIRST=0: use the other cards anyway)")
+                             "is not on a hard disk: what ComfyUI copies in at every step stays in system RAM%s "
+                             "(GPU_OFFLOAD_RAM_FIRST=0: the other cards first)",
+                             "; the copies for model switches still go to the other NVIDIA cards"
+                             if any(not _is_park(c) for c, _ in self.devices) else ", as without this package")
                 # ComfyUI already had its try above when RAM came first; not a second one.
                 return r if ram_first else self.orig_pin_memory(module, subset=subset, size=size)
             if d is None:
@@ -750,8 +819,8 @@ class GPUOffload:
             pin = None
             for _ in range(4):
                 try:
-                    if d == AMD:
-                        pin = self.park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
+                    if _is_park(d):
+                        pin = d.park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
                     else:
                         pin = torch.empty(size, dtype=torch.uint8, device=d)
                     break
@@ -759,7 +828,7 @@ class GPUOffload:
                     # The room was counted but is not in one piece (single frees leave holes), or another program
                     # took it: more cached refills make way, then again.
                     self.counts["pin_alloc_retries"] += 1
-                    if (d == AMD and not self._amd_fills()) or self._drop_fills(size, device=d) == 0:
+                    if (_is_park(d) and not self._park_fills(d)) or self._drop_fills(size, device=d) == 0:
                         break
             if pin is None:
                 self.counts["to_ram"] += 1
@@ -779,7 +848,7 @@ class GPUOffload:
         count as work: about 18 s after its last own work its CUDA context lets it drop to a low power state with a
         PCIe Gen1 link, and the copies run at an eighth of their speed. A one-element kernel on it at most once a second while copies
         flow keeps it awake; nothing runs while ComfyUI is idle."""
-        p = self.pokes.get(d.index) if d != AMD else None
+        p = self.pokes.get(d.index) if not _is_park(d) else None
         if p is None:
             return
         now = time.monotonic()
@@ -820,7 +889,7 @@ class GPUOffload:
             if self._nbytes(r) < n:
                 raise ValueError("ComfyUI-GPU-Offload: destination %d bytes, weight %d" % (self._nbytes(r), n))
             d = getattr(src, TAG)
-            if d == AMD:
+            if _is_park(d):
                 self._amd_copy(r, src, n, stream)
                 self._count("pin on the %s card" % self._other_vendor(), n, t0)
                 return
@@ -833,12 +902,13 @@ class GPUOffload:
         # (Filling r first does not work: comfy-aimdo's file reader puts its upload on the null stream of the
         # thread's current card, which no wait on the other card covers.)
         if r is not None and getattr(r, TAG, None) is not None:
-            if r2 is None and self.reverse and getattr(r, TAG, None) == AMD:
+            c = getattr(r, TAG, None)
+            if r2 is None and self.reverse and _is_park(c):
                 tmp = torch.empty(self._nbytes(r), dtype=torch.uint8, device=self.work)
                 with self.pause():
                     self.orig_cast_to_gathered(tensors, tmp, non_blocking=False, stream=None, r2=None)
                     torch.cuda.synchronize(self.work)
-                self.park.store(self.park.ptr(r), tmp)
+                c.park.store(c.park.ptr(r), tmp)
                 return
             if r2 is None:
                 with self.pause():
@@ -892,7 +962,7 @@ class GPUOffload:
             if self._nbytes(r2) < n:
                 return False
             d = getattr(fill, TAG)
-            if d == AMD:
+            if _is_park(d):
                 self._amd_copy(r2, fill, n, stream)
                 self._count("cached refill on the %s card" % self._other_vendor(), n, t0)
             else:
@@ -927,11 +997,10 @@ class GPUOffload:
         if d not in order or order.index(d) == 0:
             return
         with self.lock, self.pause():
-            amd = self._amd_fills(key)
             busy = self._busy_devices()
             target = None
             for t in order[:order.index(d)]:
-                if (t == AMD and not amd) or (t != AMD and t.index in busy):
+                if (_is_park(t) and not self._park_fills(t, key)) or (not _is_park(t) and t.index in busy):
                     continue
                 if self._room(t) < n:
                     # copies used at least two times fewer give way (equal counts stay: no back and forth)
@@ -946,8 +1015,8 @@ class GPUOffload:
             if target is None:
                 return
             try:
-                if target == AMD:
-                    new = self.park.empty_like(torch.empty(n, dtype=torch.uint8, device="meta"))
+                if _is_park(target):
+                    new = target.park.empty_like(torch.empty(n, dtype=torch.uint8, device="meta"))
                 else:
                     new = torch.empty(n, dtype=torch.uint8, device=target)
             except torch.OutOfMemoryError:
@@ -960,22 +1029,23 @@ class GPUOffload:
             setattr(key, FILL_TAG, new)
             old_ptr = entry[3]
             self.filled[str(d)] -= entry[1]
-            entry[2], entry[3] = target, (self._park_ptr(new) if target == AMD else 0)
+            entry[2], entry[3] = target, (self._park_ptr(new) if _is_park(target) else 0)
             self.filled[str(target)] = self.filled.get(str(target), 0) + entry[1]
             self.counts["refills_moved_faster"] += 1
             (stream or torch.cuda.current_stream(self.work)).synchronize()   # the old copy is read until here
             del fill
             if old_ptr:
-                self.park.free(old_ptr)
+                d.park.free(old_ptr)
 
     def _keep_refill(self, key, r2, n, stream, uses):
         with self.lock, self.pause():
-            amd = self._amd_fills(key)            # the AMD card only if it frees singly
+            def park_ok(c):                       # a park card only if it frees singly (and is not slow)
+                return self._park_fills(c, key)
             # The fastest card with room: a refill is on the way to the first step after each model switch. Pins
             # still come first: they push refills out of a card they need (_pick_for_pin). (Slowest first before:
             # with a Radeon and a chipset 3090 beside the working 3090, 12 GB of RAM, 12.9 s against 11.7 with the
             # Radeon alone, the refills copied at 6.5 GB/s instead of 13.4.)
-            d = self._pick(n, amd=amd)
+            d = self._pick(n, park_ok=park_ok)
             if d is None and uses > 1:
                 # No room: a weight refilled more often than some kept ones takes the room of the least used of
                 # them, all of that use count at once (one wait for the copies): with the same prompt again, the
@@ -983,7 +1053,8 @@ class GPUOffload:
                 # with a new prompt at every image every copy has the same count, and what is kept stays.
                 for c in (self.devices or []):
                     dev = c[0]
-                    if (dev == AMD and not amd) or (dev != AMD and dev.index in self._busy_devices()):
+                    if (_is_park(dev) and not park_ok(dev)) or \
+                            (not _is_park(dev) and dev.index in self._busy_devices()):
                         continue
                     least = min((self._uses(f[0](), bump=False) for f in self.fills
                                  if f[2] == dev and f[0]() is not None), default=None)
@@ -991,12 +1062,12 @@ class GPUOffload:
                             self._drop_fills(float("inf"), device=dev, below=least + 1) > 0:
                         self.counts["refills_evicted_for_hotter"] += 1
                         break
-                d = self._pick(n, amd=amd)
+                d = self._pick(n, park_ok=park_ok)
             if d is None:
                 return True                       # no room: this refill stays a disk read, as without this package
             try:
-                if d == AMD:
-                    fill = self.park.empty_like(torch.empty(n, dtype=torch.uint8, device="meta"))
+                if _is_park(d):
+                    fill = d.park.empty_like(torch.empty(n, dtype=torch.uint8, device="meta"))
                 else:
                     fill = torch.empty(n, dtype=torch.uint8, device=d)
             except torch.OutOfMemoryError:
@@ -1004,7 +1075,7 @@ class GPUOffload:
             setattr(fill, TAG, d)
             self._to_other(fill, r2, n, stream)   # after ComfyUI's own fill of r2, on the same stream
             setattr(key, FILL_TAG, fill)
-            self.fills.append([weakref.ref(key), n, d, self._park_ptr(fill) if d == AMD else 0])
+            self.fills.append([weakref.ref(key), n, d, self._park_ptr(fill) if _is_park(d) else 0])
             self.filled[str(d)] = self.filled.get(str(d), 0) + n
             self.counts["refills_cached"] += 1
         return True
@@ -1025,7 +1096,7 @@ class GPUOffload:
                 self.devices = self._decide_devices()
             if not self.devices:
                 return False
-            d = self._pick(size, amd=False)
+            d = self._pick(size)
             if d is None:
                 self.counts["to_ram"] += 1
                 return False
@@ -1048,7 +1119,8 @@ class GPUOffload:
                 "system_ram_gbps": round(self.ram_gbps, 2) if self.ram_gbps else None,
                 "pins_gb": {k: round(v / 1e9, 3) for k, v in self.kept.items()},
                 "refills_gb": {k: round(v / 1e9, 3) for k, v in self.filled.items()},
-                "amd_live_gb": round(self.park.live() / 1e9, 3) if self.park is not None else None,
+                "amd_live_gb": round(sum(c.park.live() for c in self.parks) / 1e9, 3) if self.parks else None,
+                "park_live_gb": {str(c): round(c.park.live() / 1e9, 3) for c in self.parks},
                 "copies": {k: {"calls": v[0], "gb": round(v[1] / 1e9, 3), "s": round(v[2], 2)}
                            for k, v in self.paths.items()},
                 "subsets": sorted(self.subsets),
@@ -1064,8 +1136,8 @@ class GPUOffload:
                     self._drop(module, e)
             self.entries = []
             self._drop_fills(float("inf"))
-            if self.park is not None:
-                self.park.reset()          # every buffer on the AMD card at once (it has no single free)
+            for c in self.parks:
+                c.park.reset()             # every buffer on the park card at once (an old library has no single free)
             torch.cuda.empty_cache()
 
 
@@ -1088,6 +1160,59 @@ def _signatures_match():
     return ""
 
 
+def _rocm_fixes():
+    """ComfyUI on a Radeon (ROCm) with a model bigger than the card failed in two ways that are not this package's, and
+    that block what it is for (MiniMax H3, int8, on an RX 6800 XT with ROCm 7.14, measured 2026-12-18):
+    - ROCm keeps an open file (a dma-buf) per memory allocation, and with dynamic VRAM ComfyUI held 1,240 of them: past
+      the usual limit of 1,024 every further allocation failed as "out of memory" while 5.4 GB of the card were free.
+      The process's own limit is raised to the system's maximum (`ulimit -Hn`).
+    - ComfyUI computes with int8 weights through torch._int_mm wherever supports_int8_compute() says yes, and it says
+      yes for every AMD card; on ROCm that matmul needs hipBLASLt, and ROCm 7.14's has no kernels for RDNA2 (RX 6000):
+      "HIPBLAS_STATUS_INVALID_VALUE". The card is asked once; where it fails, ComfyUI dequantizes int8 weights instead,
+      as it already does for int8 text encoders.
+    GPU_OFFLOAD_ROCM_FIXES=0 leaves both as they are."""
+    if getattr(torch.version, "hip", None) is None or os.environ.get("GPU_OFFLOAD_ROCM_FIXES", "1") == "0":
+        return
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard == resource.RLIM_INFINITY:
+            hard = 1 << 20
+        if soft != resource.RLIM_INFINITY and soft < hard:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+            log.info("ComfyUI-GPU-Offload: open-file limit raised from %d to %d (ROCm keeps one per memory allocation; "
+                     "a big model passes 1,024; GPU_OFFLOAD_ROCM_FIXES=0 leaves it)", soft, hard)
+    except Exception as e:
+        log.info("ComfyUI-GPU-Offload: open-file limit left as it is (%s)", e)
+    import comfy.model_management as mm
+    orig = getattr(mm, "supports_int8_compute", None)
+    if orig is None or getattr(orig, "_gpu_offload", False):
+        return
+    works = {}
+
+    def supports_int8_compute(device=None):
+        if not orig(device):
+            return False
+        d = torch.device(device) if device is not None else mm.get_torch_device()
+        if d.type != "cuda":
+            return True
+        k = d.index if d.index is not None else torch.cuda.current_device()
+        if k not in works:
+            try:
+                a = torch.ones((32, 32), dtype=torch.int8, device=torch.device("cuda", k))
+                torch._int_mm(a, a)
+                torch.cuda.synchronize(k)
+                works[k] = True
+            except Exception as e:
+                works[k] = False
+                log.info("ComfyUI-GPU-Offload: int8 matmuls fail on %s (%s): ComfyUI dequantizes int8 weights there "
+                         "instead (GPU_OFFLOAD_ROCM_FIXES=0 leaves it)", torch.cuda.get_device_name(k),
+                         (str(e).splitlines() or [""])[0][:60])
+        return works[k]
+    supports_int8_compute._gpu_offload = True
+    mm.supports_int8_compute = supports_int8_compute
+
+
 def _install():
     global INSTANCE
     if os.environ.get("GPU_OFFLOAD", "1") == "0":
@@ -1107,11 +1232,20 @@ def _install():
         if not torch.cuda.is_available() or torch.cuda.device_count() < (1 if amd else 2):
             log.info("ComfyUI-GPU-Offload: fewer than two cards; doing nothing")
             return
+        if amd and not comfy.memory_management.aimdo_enabled and torch.cuda.device_count() < 2:
+            # The legacy loader copies each weight with PyTorch's .to(), so only another torch device can hold it; a
+            # card held through VRAMShare's park library is none (under ROCm the NVIDIA cards are placeholders). Until
+            # 0.4.1 the package said "on" here and did nothing.
+            log.info("ComfyUI-GPU-Offload %s: ComfyUI's legacy loader is on (--disable-dynamic-vram, or ROCm before "
+                     "7.14), and the card held through VRAMShare cannot hold its weights; doing nothing (ComfyUI's "
+                     "dynamic VRAM is needed for it)", __version__)
+            return
         INSTANCE = GPUOffload()
     except Exception as e:
         log.warning("ComfyUI-GPU-Offload: not started (%s); ComfyUI runs as usual", e)
         INSTANCE = None
         return
+    _rocm_fixes()
     if comfy.memory_management.aimdo_enabled:
         comfy.pinned_memory.pin_memory = INSTANCE.pin_memory
         comfy.model_management.cast_to_gathered = INSTANCE.cast_to_gathered
