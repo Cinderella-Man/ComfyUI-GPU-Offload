@@ -42,7 +42,7 @@ import weakref
 
 import torch
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
@@ -245,7 +245,8 @@ class GPUOffload:
         self.counts = {"kept": 0, "to_ram": 0, "dropped": 0, "skipped_writable": 0, "pokes": 0,
                        "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0, "ram_first_pinned": 0,
                        "slow_card_skipped": 0, "refills_evicted_for_hotter": 0, "pin_alloc_retries": 0,
-                       "park_fetches_waited": 0, "park_fetches_queued": 0, "park_wait_switches": 0}
+                       "park_fetches_waited": 0, "park_fetches_queued": 0, "park_wait_switches": 0,
+                       "refills_moved_faster": 0}
         self.early_park = None       # ROCm: the NVIDIA card's park library, set up when ComfyUI starts (below)
         if self.amd_dir and getattr(torch.version, "hip", None):
             # Its landing buffer lives in the AMD card's video memory, which ComfyUI fills with the model before the
@@ -436,6 +437,11 @@ class GPUOffload:
         if self.reverse and getattr(dst, TAG, None) == AMD:
             self.park.store(self.park.ptr(dst), src.reshape(-1).view(torch.uint8)[:nbytes], stream)
         else:
+            # Copies into an idle NVIDIA card run at its PCIe Gen1 speed too: a chipset 3090 took the first image's
+            # 23 GB of model-switch copies at 0.26 GB/s (146 s for the first image against 62).
+            d = getattr(dst, TAG, None)
+            if d is not None and d != AMD:
+                self.poke(d)
             self.rt.copy(dst, src, nbytes, stream)
 
     def _other_vendor(self):
@@ -769,9 +775,9 @@ class GPUOffload:
             return True
 
     def poke(self, d):
-        """The other card only serves reads by the working card's copy engine, which does not count as work: about
-        18 s after its last own work its CUDA context lets it drop to a low power state with a PCIe Gen1 link, and
-        the copies run at an eighth of their speed. A one-element kernel on it at most once a second while copies
+        """The other card only serves the working card's copy engine (reads, and writes into it), which does not
+        count as work: about 18 s after its last own work its CUDA context lets it drop to a low power state with a
+        PCIe Gen1 link, and the copies run at an eighth of their speed. A one-element kernel on it at most once a second while copies
         flow keeps it awake; nothing runs while ComfyUI is idle."""
         p = self.pokes.get(d.index) if d != AMD else None
         if p is None:
@@ -894,6 +900,9 @@ class GPUOffload:
                 self.rt.copy(r2, fill, n, stream)
                 self._count("cached refill", n, t0)
             self.counts["refill_hits"] += 1
+            t1 = time.perf_counter()
+            self._promote(key, fill, d, r2, n, stream, uses)
+            self._count("cached refill: checks for a faster card", 0, t1)
             return True
         if not self._model_file_backed(tensors):
             return False
@@ -905,6 +914,59 @@ class GPUOffload:
             return self._keep_refill(key, r2, n, stream, uses)
         finally:
             self._count("refill kept on another card", 0, t1)
+
+    def _promote(self, key, fill, d, r2, n, stream, uses):
+        """A copy for model switches used again from a card slower than another one with room, or than one holding
+        copies used less often, moves there (from r2, the working card's copy of it just queued). The first image
+        puts copies wherever there is room at that moment: with a Radeon and a chipset 3090 beside the working 3090
+        the image model's copies, used at every image, stayed on the chipset card at 6.5 GB/s while the Radeon
+        (13.4 GB/s) held room or copies used once (12 GB of RAM: 12.1 s against 11.8 with the Radeon alone)."""
+        if uses < 2 or not self.devices:
+            return
+        order = [c[0] for c in self.devices]              # fastest first
+        if d not in order or order.index(d) == 0:
+            return
+        with self.lock, self.pause():
+            amd = self._amd_fills(key)
+            busy = self._busy_devices()
+            target = None
+            for t in order[:order.index(d)]:
+                if (t == AMD and not amd) or (t != AMD and t.index in busy):
+                    continue
+                if self._room(t) < n:
+                    # copies used at least two times fewer give way (equal counts stay: no back and forth)
+                    least = min((self._uses(f[0](), bump=False) for f in self.fills
+                                 if f[2] == t and f[0]() is not None), default=None)
+                    if least is None or least >= uses - 1:
+                        continue
+                    self._drop_fills(n - self._room(t), device=t, below=uses - 1)
+                if self._room(t) >= n:
+                    target = t
+                    break
+            if target is None:
+                return
+            try:
+                if target == AMD:
+                    new = self.park.empty_like(torch.empty(n, dtype=torch.uint8, device="meta"))
+                else:
+                    new = torch.empty(n, dtype=torch.uint8, device=target)
+            except torch.OutOfMemoryError:
+                return
+            setattr(new, TAG, target)
+            self._to_other(new, r2, n, stream)            # after the copy into r2, on the same stream
+            entry = next((f for f in self.fills if f[0]() is key and f[2] == d), None)
+            if entry is None:                             # dropped meanwhile: keep it where it is
+                return
+            setattr(key, FILL_TAG, new)
+            old_ptr = entry[3]
+            self.filled[str(d)] -= entry[1]
+            entry[2], entry[3] = target, (self._park_ptr(new) if target == AMD else 0)
+            self.filled[str(target)] = self.filled.get(str(target), 0) + entry[1]
+            self.counts["refills_moved_faster"] += 1
+            (stream or torch.cuda.current_stream(self.work)).synchronize()   # the old copy is read until here
+            del fill
+            if old_ptr:
+                self.park.free(old_ptr)
 
     def _keep_refill(self, key, r2, n, stream, uses):
         with self.lock, self.pause():

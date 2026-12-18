@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0 (2026-12-18)
+
+- **ComfyUI on an AMD Radeon, an NVIDIA card holding what does not fit** (ROCm 7.14 or later; VRAMShare's park library
+  from 2026-12-18 on). Radeon RX 6800 XT with an RTX 3090, Qwen Image 2.1: level with RAM to spare, 1.07x with a new
+  prompt for each image, with nothing read from the disk instead of 11 GB per image; the Radeon's own computing (6 s a
+  step) sets the pace there ([results](docs/results.md#comfyui-on-the-radeon-an-rtx-3090-holding)).
+- **0.3.1's numbers at 8 GB of RAM and with a new prompt for each image were wrong** (14.1, 24.4 and 17.1 s). The
+  Radeon's memory filled, and amdgpu put the further copies in system RAM without an error, outside the test's RAM
+  limit. The package now never puts more on an AMD card than its video memory had free at the start. Measured again:
+  18.5 s (3.2x), 43.4 s (1.2x), 33.4 s (1.25x). The 12, 16 and 24 GB rows stand: 11.9 s (4.0x), 11.6 s (1.5x), level
+  ([results](docs/results.md#the-same-two-cards-on-another-board-both-in-slots-wired-to-the-cpu)).
+- **The first image no longer takes longer** (0.3.1: 68-163 s against ComfyUI alone's 60): the AMD card's memory is
+  made ahead, in the background, and the first image takes 59-62 s (91 s with 12 GB of RAM).
+- **Copies from an AMD card**: ComfyUI's thread waits for each one, or queues it, picked every 5 s from how busy that
+  thread is: waiting is 4-6 % faster while it has time to spare, queueing 15 % faster when it also reads the model
+  file (8 GB of RAM). `GPU_OFFLOAD_AMD_WAIT=1` or `=0` fixes it.
+- **Three cards** (an RTX 3090 working, a Radeon and a chipset RTX 3090 beside it), 12 GB of RAM: 12.9 s, slower than
+  the Radeon alone (11.7), is now 11.9 s, level with it; a new prompt for each image at 32 GB: 18.9 s against
+  ComfyUI alone's 41.8 (2.2x). System RAM comes first when the only cards that take per-step weights are AMD cards (a
+  card much slower than RAM takes none); copies for model switches go to the fastest card with room and move to a
+  faster card when used again; a card being written into is kept awake (an idle chipset 3090 took them at PCIe Gen1
+  speed, and the first image 146 s instead of 62).
+- Copies for model switches used more often push out the least used when an AMD card is full; a failed pin
+  allocation is retried.
+- Stats: time per copy path, `park_fetches_waited` / `park_fetches_queued`, `refills_moved_faster`.
+
 ## 0.3.2 (2026-12-18)
 
 - An Intel Arc card beside an NVIDIA card works like a Radeon, through VRAMShare's park library (VRAMShare from

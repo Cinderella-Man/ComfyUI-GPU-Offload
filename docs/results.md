@@ -3,8 +3,10 @@
 Every measurement behind the README, on my two test machines, 2026-12-17. **Each row gives ComfyUI the same cards as
 the package, each side at its best**: ComfyUI's own ways to use another card (the text encoder or the VAE on it) and
 its own options (`--disable-fast-disk`) were tried, and the table shows the best of them. Where ComfyUI cannot use a
-card at all (a Radeon beside an NVIDIA card), its best is without it. **Every image made with the package was pixel
-for pixel the same as ComfyUI's own** (compared with a script, every image of every row).
+card at all (a Radeon beside an NVIDIA card), its best is without it. **Every image made with the package on an NVIDIA
+card was pixel for pixel the same as ComfyUI's own** (compared with a script, every image of every row). On a Radeon
+under ROCm, two runs of ComfyUI alone already differ slightly, and the package's images differ by no more
+([below](#comfyui-on-the-radeon-an-rtx-3090-holding)).
 
 ## How it was measured
 
@@ -130,6 +132,32 @@ library with single frees). The same rows, the package only, against the ComfyUI
 576 copies kept on the Radeon; at 8 GB one gave way to the weights needed at every step. The first image takes longer
 while the Radeon fills: 68-89 s, 163 s at 12 GB (ComfyUI alone about 60 s). Every image identical (30 compared).
 
+**The 8 GB row and the two rows with a new prompt each image above are wrong.** The Radeon's 16 GB filled up, and
+amdgpu then put the package's further copies in system RAM (GTT) without an error, outside the cgroup's limit: those
+rows ran with more RAM than their label (with a new prompt each image, about 40 GB of copies sat there). The 12, 16
+and 24 GB rows held under 16 GB on the Radeon and stand. Since 0.4.0 the package puts no more on the Radeon than its
+video memory had free when ComfyUI started.
+
+**0.4.0, measured again** (the cap above; the Radeon's memory made ahead in the background, so the first image no
+longer waits for it; each copy from the Radeon waits or is queued, picked every 5 s from how busy ComfyUI's thread is).
+Seconds per image, the median of images 2-6 (2-4 where marked) with their range:
+
+| | ComfyUI alone | 0.4.0 | Disk read per image | First image |
+|---|---|---|---|---|
+| 24 GB | 11.59 | 11.55 (11.52-14.34): level | 0 (5.1 GB at image 2) | 59.0 s |
+| 16 GB | 17.25 | **11.57** (11.52-20.64): 1.49x | 0 (9.8 GB at image 2) | 62.4 s |
+| 12 GB | 47.71 (38.96-111.88) | **11.86** (11.84-17.03): 4.0x on the median | 0-0.15 GB (9.8 at image 2) | 91.1 s |
+| 8 GB (4 images) | 58.66 | **18.54** (18.04-18.54): 3.2x | 10.0-10.7 GB | 61.9 s |
+| 16 GB, a new prompt each image (4 images) | 52.19 | **43.36** (43.13-49.87): 1.20x | 48.4 GB | 60.8 s |
+| 32 GB, a new prompt each image (4 images) | 41.81 | **33.37** (33.36-33.42): 1.25x | 33.4 GB | 58.4 s |
+
+Every image identical to ComfyUI alone's (30 compared). At 12 GB ComfyUI's thread waited for 2,251 copies from the
+Radeon and queued 2,695, switching 12 times. How the two ways compared before the package picked (0.4.0's park library
+with one way fixed, images 2-6): 16 GB waiting 11.53 s, queued 12.26 s; 12 GB waiting 11.70-11.79 s, queued
+12.13-12.17 s; 8 GB waiting 21.04-21.15 s, queued 17.61-18.19 s. Waiting holds ComfyUI's thread; a queued copy holds
+back the other copies sharing its hardware queue on the card. At 8 GB the thread also reads about 10 GB of the model
+file per image, and holding it costs more.
+
 **RAM first or the Radeon first, with a Radeon as fast as RAM (0.3.0):** RAM first was level or best at 24 GB, 32 GB with a new
 prompt each image, 12 GB and 8 GB; the Radeon first was better at 16 GB (13.03 against 16.04 s; 42.94 against 49.70 s
 with a new prompt) and on the slow disk (2.35x; the package puts it first by itself for a model file on a SATA disk or
@@ -137,6 +165,57 @@ a hard disk). RAM first stays the default. Every image identical (62 compared), 
 
 At 24 GB RAM first leaves 2 of 194 per-step weights on the Radeon, and the Radeon's copy, which holds ComfyUI's thread
 until it is done, costs 4 % per step.
+
+<a id="comfyui-on-the-radeon-an-rtx-3090-holding"></a>
+## ComfyUI on the Radeon, an RTX 3090 holding
+
+The same board and cards, the other way round: ComfyUI runs on the Radeon RX 6800 XT, and the RTX 3090 holds what
+does not fit, through VRAMShare's park library (`NvPark`: the 3090 writes each weight into landing slots in the
+Radeon's memory; the package 0.4.0, VRAMShare's park library from 2026-12-18). ComfyUI v0.49.0 on PyTorch 2.14.1 for
+ROCm 7.14, whose comfy-aimdo 0.6.2 enables ComfyUI's dynamic VRAM on the Radeon. The 3090 reaches the Radeon at 13.0
+GB/s, pinned RAM at 14.0. Qwen Image 2.1 (bf16, 14.2 GB) with the int8 Qwen3-VL 8B text encoder, 10 steps at
+1024x1024 (the Radeon takes 6.1 s per step), seconds per image:
+
+| | ComfyUI alone on the Radeon | With the 3090 holding | Disk read per image (alone / with the 3090) |
+|---|---|---|---|
+| 16 GB | 64.18, 64.17 (two runs of 2 images: 64.2) | 64.25, 64.30: level | 0 / 0 |
+| 8 GB | 66.10, 64.29 | 64.74, 64.31: level | 0.8, 0 / 0.87, 0 |
+| 16 GB, a new prompt each image (4 images) | 69.19, 66.39, 66.31 | 73.80, **65.09, 62.23**: 1.07x once filled | 10.7 / 10.1 (filling), then 0 |
+
+First images 80.9-91.7 s on both sides (the Radeon's ROCm libraries load then). The 3090 held at most 0.9 GB at 16 GB
+(RAM first) and 2.2 GB at 8 GB: this model fits the Radeon's 16 GB with 8 GB of RAM nearly whole, and the Radeon's
+own computing sets the pace. With a new prompt each image the 3090 holds the copies for model switches and the disk
+reads stop. A model that fits neither the Radeon nor RAM was not measured.
+
+**Images.** ROCm on this card does not make the same image twice to the bit: two runs of ComfyUI alone differed by
+0.04-0.06 of 255 on average (at most 11-22), in 10-15 % of the pixels. The images with the 3090 holding differ from
+ComfyUI alone's by the same amount.
+
+**The machine went down once**, in ComfyUI alone's first run on the Radeon (the package off), 25 s into the VAE
+decode, with no log left. Seven runs afterwards, that one included, were clean. Another program that restarted every
+30 s and looked for the cards was running at that moment and not in the clean runs; not proven to be the cause.
+
+## Three cards: the Radeon and a chipset RTX 3090 beside the working 3090
+
+The same board with every card shown to ComfyUI: the working RTX 3090 and the Radeon on the CPU's lanes, a second RTX
+3090 behind the X570 chipset (PCIe 4.0 x4; it reaches the working card at 6.6 GB/s, half of RAM's 13.4). By the
+slow-card rule the chipset 3090 takes no per-step weights, only copies for model switches. MiniMax H3, seconds per
+image (images 2-6):
+
+| | ComfyUI alone | The Radeon alone beside (0.4.0) | Three cards, before the fixes | Three cards, 0.4.0 |
+|---|---|---|---|---|
+| 12 GB | 47.71 (38.96-111.88) | 11.86 | 12.85-12.88; 12.11 with the first two fixes | **11.84-11.88** (12.52 while copies move), first image 62.6 s |
+| 16 GB | 17.25 | 11.57 | 11.79-11.81 with the first two fixes, first image 146.2 s | **11.56-11.60**, first image 61.5 s |
+| 32 GB, a new prompt each image (4 images) | 41.81 | 33.37 | 21.7, 20.3; **18.85-18.87** with the first two fixes (2.2x) | not measured again |
+
+The fixes, in order: (1) system RAM first also when a chipset card sits beside the Radeon (it takes no pins, but it
+had switched RAM first off: the pins went to the Radeon first); (2) copies for model switches on the fastest card with
+room, not the slowest; (3) the chipset 3090 kept awake while the copies are written into it (idle, it fell to its
+PCIe Gen1 link and took the first image's 23 GB at 0.26 GB/s); (4) a copy used again moves to a faster card that has
+room or holds copies used fewer times (the text encoder's copies came first and took the Radeon; the image model's,
+used at every image, stayed on the chipset card: 30 moved at 12 GB). With a new prompt each image, 16 + 24 GB of other
+cards hold the whole cycle of model and text encoder, and nothing is read from the disk. Every image identical to
+ComfyUI alone's (28 compared).
 
 ## The same two cards swapped: the 3090 on x16, the Radeon behind the chipset
 
@@ -319,15 +398,23 @@ takes about 2.5 minutes on this card.
 - **An Intel Arc card looked full.** The package read the other card's free memory from amdgpu's counters, which an
   Intel card does not have, so it took the Arc B580 for full after the first gigabyte. 0.3.2 asks VRAMShare's park
   library instead.
+- **A full Radeon spilled into system RAM.** When its video memory is full, amdgpu hands out system RAM for new
+  memory without an error, and 0.3.1 kept adding copies there (about 40 GB with a new prompt each image), outside the
+  test's RAM limit. 0.4.0 caps what it puts on an AMD card at the video memory free at the start.
+- **ComfyUI on the Radeon left the 3090 unused**, twice: the park library's landing slots were made when the first
+  weight did not fit, by then in a Radeon full of the model (amdgpu put them in system RAM); and ComfyUI runs in
+  PyTorch's inference mode, where a slice of a placeholder tensor forgets the placeholder, so the park library found no
+  address. The slots are now made when ComfyUI starts, and placeholders go to the library by address.
 
 ## Not tested
 
-- Two AMD Radeon cards (ROCm).
+- Two AMD Radeon cards (ROCm): there is one AMD card here.
+- ComfyUI on the Radeon with a model that fits neither the Radeon nor RAM.
 - An Intel Arc card beside an NVIDIA card faster than the Tesla P100, an Arc A-series card, and the Arc card with a
   model file on an NVMe disk.
 - NVIDIA's own driver itself; CUDA P2P was switched off through VRAMShare's layer instead.
 - Cards other than the RTX 3090, a working card smaller than 24 GB (only simulated), and video models.
 - ComfyUI versions other than v0.49.0.
-- Long runs: the longest here was 6 images per row, about 80 rows in all.
+- Long runs: the longest here was 6 images per row, about 80 rows in all (an hour-long run is on the way).
 - The cold start: the first image of a row took 0-10 s longer than without the package, twice 22-23 s longer (32 GB
   of RAM) and once 67 s longer (32 GB, two cards; not explained, not seen again).

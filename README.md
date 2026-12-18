@@ -2,13 +2,16 @@
 
 When a model is bigger than your NVIDIA card, ComfyUI keeps the rest in system RAM, and when RAM is too small for it,
 reads that part from the disk again at every step. This package keeps it in another card's memory instead, **an AMD
-Radeon's or an Intel Arc's too**, which ComfyUI cannot use at all next to an NVIDIA card. ComfyUI still runs on one card, and nothing in
-your workflows changes.
+Radeon's or an Intel Arc's too**, which ComfyUI cannot use at all next to an NVIDIA card. It works the other way round
+too: ComfyUI on a Radeon, an NVIDIA card holding the rest. ComfyUI still runs on one card, and nothing in your
+workflows changes.
 
 - **What you get:** fewer disk reads, and faster images, when your RAM is too small for the model. How much depends
   on which card sits in which slot, and on your disk. On my RTX 3090 + Radeon RX 6800 XT with the 3090 in a slow PCIe
   3.0 x4 slot: 7-12 % with a fast NVMe, 1.2-1.4x with a disk as slow as a SATA SSD. With both cards in slots wired to
-  the CPU (another board): 4.2x with 8 GB of RAM, 3.9x with 12 GB, 1.46x with 16 GB. With the 3090 in the fast slot and
+  the CPU (another board): 4.0x with 12 GB of RAM, 3.2x with 8 GB, 1.5x with 16 GB, 1.2x with a new prompt for each
+  image. ComfyUI on the Radeon with the 3090 holding: level, 1.07x with a new prompt for each image (the Radeon
+  computes slowly, so the copies cost it little). With the 3090 in the fast slot and
   the Radeon behind the chipset (the usual layout), the Radeon is too slow to help, and the package leaves ComfyUI as
   it is. On three RTX 3090s in faster slots: 1.4-2.3x. With enough RAM it is no faster than RAM.
 - **Who it is for:** ComfyUI on Linux, models that do not fit your card, not enough RAM to hold the rest, and a second
@@ -16,8 +19,9 @@ your workflows changes.
   [VRAMShare](https://github.com/Cinderella-Man/vramshare)), or more NVIDIA cards.
 - **What you need first:** ComfyUI v0.49.0 (the version I tested), two or more cards, and `git`.
 
-This is experimental. I tested it on two machines of mine and on a reader's ([results](docs/results.md)). Every image it produced was pixel for
-pixel the same as ComfyUI's own.
+This is experimental. I tested it on two machines of mine and on a reader's ([results](docs/results.md)). On NVIDIA
+cards every image it produced was pixel for pixel the same as ComfyUI's own. On a Radeon under ROCm, ComfyUI's own
+images differ slightly from run to run, and the package's differ from them by no more than that.
 
 ## What it does for you
 
@@ -49,25 +53,48 @@ hand; on a real SATA disk or hard disk the package picks it by itself (not yet r
 **The same two cards, both in slots wired to the CPU** (another board: Ryzen 9 5900X, X570, x8/x8 PCIe 4.0; the
 models on a PCIe 3.0 NVMe under disk encryption). The Radeon reaches the 3090 at 13.3 GB/s, as fast as RAM (13.4):
 
-| Your machine | ComfyUI alone | With the Radeon (0.3.1) |
-|---|---|---|
-| 24 GB of RAM | 11.6 s | 11.7 s (level) |
-| 16 GB of RAM | 17.3 s, 10 GB read from disk per image | **11.8 s** (1.46x faster), nothing read |
-| 12 GB of RAM | 39-112 s (median 47.7), 61 GB read from disk per image | **12.1 s** (3.9x faster on the median), nothing read |
-| **8 GB of RAM** | 58.7 s, 96 GB read from disk per image | **14.1 s** (4.2x faster), 0.3 GB read |
-| 16 GB of RAM, a new prompt for each image | 52.2 s | **24.4 s** (2.1x faster) |
-| 32 GB of RAM, a new prompt for each image | 41.8 s, 50 GB read from disk per image | **17.1 s** (2.4x faster), nothing read |
-| 16 GB of RAM, a slow disk (500 MB/s) | 30.6 s | 13.0 s with 0.3.0 and the Radeon first (2.35x); 0.3.1 not measured there |
+| Your machine | ComfyUI alone | With the Radeon (0.4.0) | 0.3.1 as published |
+|---|---|---|---|
+| 24 GB of RAM | 11.6 s | 11.6 s (level) | 11.7 s |
+| 16 GB of RAM | 17.3 s, 10 GB read from disk per image | **11.6 s** (1.5x faster), nothing read | 11.8 s |
+| **12 GB of RAM** | 39-112 s (median 47.7), 61 GB read from disk per image | **11.9 s** (4.0x faster on the median), nothing read | 12.1 s |
+| 8 GB of RAM | 58.7 s, 96 GB read from disk per image | **18.5 s** (3.2x faster), 10 GB read | 14.1 s: wrong (below) |
+| 16 GB of RAM, a new prompt for each image | 52.2 s, 63 GB read from disk per image | **43.4 s** (1.2x faster), 48 GB read | 24.4 s: wrong |
+| 32 GB of RAM, a new prompt for each image | 41.8 s, 50 GB read from disk per image | **33.4 s** (1.25x faster), 33 GB read | 17.1 s: wrong |
+| 16 GB of RAM, a slow disk (500 MB/s) | 30.6 s | not measured | 13.0 s with 0.3.0 and the Radeon first (2.35x) |
 
 With 16 GB of RAM and the Radeon, this machine makes images as fast as with 24 GB and no Radeon. The Radeon holds both
 what RAM cannot and a copy of the weights ComfyUI pushes off the 3090 for the text encoder and the VAE at every image
-(it would read them back from the disk). The first image after ComfyUI starts takes longer while the Radeon fills
-(70-160 s instead of about 60).
+(it would read them back from the disk). The first image after ComfyUI starts takes about as long as ComfyUI alone's
+(61-63 s; 91 s with 12 GB of RAM).
+
+**0.3.1's numbers at 8 GB and with a new prompt for each image were wrong.** The Radeon's memory filled up, and the
+Radeon's driver then put the package's further copies in system RAM without an error: outside the RAM limit of the
+test, so those rows ran with more RAM than they said (about 40 GB more with a new prompt for each image). Since 0.4.0
+the package never puts more on the Radeon than its memory had free when ComfyUI started, and the rows above are
+measured again that way. The 12, 16 and 24 GB rows were not affected.
 
 ComfyUI alone gets uneven when RAM is this short: the disk then serves many small scattered reads (0.4 GB/s with the
 disk 88 % busy, against 1.7 GB/s for its large reads; the drive's top through its encryption is 3.2 GB/s). On a faster,
 unencrypted disk ComfyUI alone reads faster, and the gains get smaller. 0.3.0 (without the model-switch copies on the
 Radeon) gave 12.0, 16.0, 16.2, 17.0, 49.7 and 41.8 s in the rows above: [results](docs/results.md).
+
+**ComfyUI on the Radeon, the 3090 holding** (the same board; ComfyUI on ROCm 7.14; Qwen Image 2.1 bf16 with its int8
+text encoder, 10 steps at 1024x1024). ComfyUI on a Radeon cannot use the 3090 either, so ComfyUI alone is its best:
+
+| Your machine | ComfyUI alone on the Radeon | With the 3090 holding |
+|---|---|---|
+| 16 GB of RAM | 64.2 s | 64.3 s (level) |
+| 8 GB of RAM | 64.3-66.1 s | 64.3-64.7 s (level) |
+| 16 GB of RAM, a new prompt for each image | 66.3 s, 11 GB read from disk per image | **62-65 s** (1.07x faster), nothing read |
+
+The Radeon takes 6 s for each step of this model, so the copies are a small part of its time, and with 8 GB of RAM its
+own 16 GB nearly hold the rest. A model that fits neither would gain more (not tested yet).
+
+**Three cards** (the same board, a second RTX 3090 behind the chipset shown to ComfyUI too): 11.9 s with 12 GB of RAM
+and 11.6 s with 16 GB, level with the Radeon alone; with a new prompt for each image and 32 GB of RAM, 18.9 s against
+ComfyUI alone's 41.8 (2.2x faster), nothing read from the disk
+([results](docs/results.md#three-cards-the-radeon-and-a-chipset-rtx-3090-beside-the-working-3090)).
 
 **The same two cards swapped** (the 3090 in the CPU's x16 slot, the Radeon behind the chipset, PCIe 3.0 x4; the
 layout most boards with one fast slot give you). RAM now feeds the 3090 at 25 GB/s and the Radeon only at 3.2:
@@ -126,7 +153,7 @@ What does not get faster:
 | NVIDIA cards with CUDA P2P: two Tesla V100s, or GeForce cards on [the P2P guide](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus)'s patched driver | **works** as it is: three RTX 3090s (patched driver 620.73.04) |
 | GeForce cards on NVIDIA's own driver, cards of different generations, any two cards on an Intel Core CPU | **works through VRAMShare's CUDA layer** ([below](#cards-without-cuda-p2p)). Tested by switching CUDA P2P off on my machine, not yet on NVIDIA's own driver |
 | Two or more AMD Radeon cards (ROCm) | written for, **not tested**. ROCm lets Radeons reach each other directly when Resizable BAR is on |
-| An NVIDIA card and an AMD Radeon card | **works through VRAMShare** ([below](#an-amd-radeon-beside-an-nvidia-card)): RTX 3090 with Radeon RX 6800 XT |
+| An NVIDIA card and an AMD Radeon card | **works through VRAMShare** ([below](#an-amd-radeon-beside-an-nvidia-card)), ComfyUI on either card: RTX 3090 with Radeon RX 6800 XT |
 | An NVIDIA card and an Intel Arc B-series card (Arc B580, B570, Arc Pro B50 / B60) | **works through VRAMShare** ([below](#an-intel-arc-card-beside-an-nvidia-card)): Tesla P100 with Arc B580, about level in speed there |
 | One card | does nothing |
 
@@ -175,6 +202,8 @@ Environment variables, read when ComfyUI starts:
 | `GPU_OFFLOAD_REFILLS=0` | do not keep copies for model switches ([below](#model-switches)) |
 | `GPU_OFFLOAD_AMD=<folder>` | also use an AMD Radeon card or an Intel Arc card, through VRAMShare's park library ([below](#an-amd-radeon-beside-an-nvidia-card)) |
 | `GPU_OFFLOAD_RAM_FIRST=1` or `=0` | with an AMD Radeon: system RAM first and the Radeon for the rest (`1`), or the Radeon first (`0`); by default RAM first, the Radeon first for a model file on a SATA disk or a hard disk ([below](#an-amd-radeon-beside-an-nvidia-card)) |
+| `GPU_OFFLOAD_AMD_WAIT=1` or `=0` | with an AMD Radeon: ComfyUI waits for each copy from it (`1`), or queues it (`0`); by default the package picks one every 5 s ([below](#an-amd-radeon-beside-an-nvidia-card)) |
+| `VRAMSHARE_PARK_NVIDIA=1` | ComfyUI on a Radeon: which NVIDIA card holds the rest, by CUDA's numbering; default the first |
 
 `http://127.0.0.1:8188/gpu-offload/stats` (ComfyUI's own address) shows what is kept on which card.
 
@@ -222,7 +251,9 @@ ComfyUI-GPU-Offload: amd AMD Radeon RX 6800 XT (RADV NAVI21) (it writes into the
 ```
 
 **RAM first or the Radeon first.** The Radeon's copy into the NVIDIA card holds ComfyUI up until it is done, while
-a copy from RAM lets ComfyUI queue the next layers: 5-10 % per step on my machine. So by default ComfyUI keeps in RAM
+a copy from RAM lets ComfyUI queue the next layers: 5-10 % per step on my machine. (Queued instead, it holds back the
+other copies on the card behind it. Waiting is 4-6 % faster while ComfyUI has time to spare, queueing 15 % faster
+when ComfyUI is also busy reading the model file, as with 8 GB of RAM; the package measures that every 5 s and picks.) So by default ComfyUI keeps in RAM
 what fits there, as it does without this package, and the Radeon holds the rest. When the model file is on a SATA disk
 or a hard disk, the package puts the Radeon first instead: ComfyUI's copies in RAM leave less room for the disk cache,
 and a slow disk then reads the model again for every image (1.4x slower than the Radeon first, above). The log says
@@ -248,6 +279,21 @@ as RAM (not tried with ComfyUI). With a park library that gives single buffers b
 model switches; an older one keeps only the weights needed at every step. Its memory goes back when ComfyUI frees
 everything (`/gpu-offload/free`). With ComfyUI's legacy
 loader the Radeon is not used.
+
+**ComfyUI on the Radeon** (ROCm 7.14 or later, where ComfyUI's dynamic VRAM works on AMD cards): the NVIDIA card holds
+what does not fit, and it writes each weight into the Radeon. The same VRAMShare setup as above, the same start:
+
+```bash
+GPU_OFFLOAD_AMD=~/vramshare/tools/amd/park python main.py
+```
+
+Expected in the log, the first time a model does not fit:
+
+```
+ComfyUI-GPU-Offload: through VRAMShare: NVIDIA GeForce RTX 3090 (it writes into the working card) -> cuda:0 at 13.0 GB/s, system RAM 14.0 GB/s
+```
+
+With two NVIDIA cards, `VRAMSHARE_PARK_NVIDIA=1` picks the second.
 
 ## An Intel Arc card beside an NVIDIA card
 
