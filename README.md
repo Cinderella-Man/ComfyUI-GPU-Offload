@@ -2,7 +2,7 @@
 
 When a model is bigger than your NVIDIA card, ComfyUI keeps the rest in system RAM, and when RAM is too small for it,
 reads that part from the disk again at every step. This package keeps it in another card's memory instead, **an AMD
-Radeon's too**, which ComfyUI cannot use at all next to an NVIDIA card. ComfyUI still runs on one card, and nothing in
+Radeon's or an Intel Arc's too**, which ComfyUI cannot use at all next to an NVIDIA card. ComfyUI still runs on one card, and nothing in
 your workflows changes.
 
 - **What you get:** fewer disk reads, and faster images, when your RAM is too small for the model. How much depends
@@ -12,11 +12,11 @@ your workflows changes.
   the Radeon behind the chipset (the usual layout), the Radeon is too slow to help, and the package leaves ComfyUI as
   it is. On three RTX 3090s in faster slots: 1.4-2.3x. With enough RAM it is no faster than RAM.
 - **Who it is for:** ComfyUI on Linux, models that do not fit your card, not enough RAM to hold the rest, and a second
-  card with free memory: an AMD Radeon beside your NVIDIA card (through
+  card with free memory: an AMD Radeon or an Intel Arc card beside your NVIDIA card (through
   [VRAMShare](https://github.com/Cinderella-Man/vramshare)), or more NVIDIA cards.
 - **What you need first:** ComfyUI v0.49.0 (the version I tested), two or more cards, and `git`.
 
-This is experimental. I tested it on two machines ([results](docs/results.md)). Every image it produced was pixel for
+This is experimental. I tested it on two machines of mine and on a reader's ([results](docs/results.md)). Every image it produced was pixel for
 pixel the same as ComfyUI's own.
 
 ## What it does for you
@@ -127,6 +127,7 @@ What does not get faster:
 | GeForce cards on NVIDIA's own driver, cards of different generations, any two cards on an Intel Core CPU | **works through VRAMShare's CUDA layer** ([below](#cards-without-cuda-p2p)). Tested by switching CUDA P2P off on my machine, not yet on NVIDIA's own driver |
 | Two or more AMD Radeon cards (ROCm) | written for, **not tested**. ROCm lets Radeons reach each other directly when Resizable BAR is on |
 | An NVIDIA card and an AMD Radeon card | **works through VRAMShare** ([below](#an-amd-radeon-beside-an-nvidia-card)): RTX 3090 with Radeon RX 6800 XT |
+| An NVIDIA card and an Intel Arc B-series card (Arc B580, B570, Arc Pro B50 / B60) | **works through VRAMShare** ([below](#an-intel-arc-card-beside-an-nvidia-card)): Tesla P100 with Arc B580, about level in speed there |
 | One card | does nothing |
 
 To see whether two of your cards reach each other directly, run this with the Python ComfyUI uses:
@@ -172,7 +173,7 @@ Environment variables, read when ComfyUI starts:
 | `GPU_OFFLOAD_DEVICES=1,2` | the cards to use, as ComfyUI numbers them; default every card except the one ComfyUI runs on |
 | `GPU_OFFLOAD_RESERVE_MB=1024` | memory left free on each of those cards |
 | `GPU_OFFLOAD_REFILLS=0` | do not keep copies for model switches ([below](#model-switches)) |
-| `GPU_OFFLOAD_AMD=<folder>` | also use an AMD Radeon card, through VRAMShare's park library ([below](#an-amd-radeon-beside-an-nvidia-card)) |
+| `GPU_OFFLOAD_AMD=<folder>` | also use an AMD Radeon card or an Intel Arc card, through VRAMShare's park library ([below](#an-amd-radeon-beside-an-nvidia-card)) |
 | `GPU_OFFLOAD_RAM_FIRST=1` or `=0` | with an AMD Radeon: system RAM first and the Radeon for the rest (`1`), or the Radeon first (`0`); by default RAM first, the Radeon first for a model file on a SATA disk or a hard disk ([below](#an-amd-radeon-beside-an-nvidia-card)) |
 
 `http://127.0.0.1:8188/gpu-offload/stats` (ComfyUI's own address) shows what is kept on which card.
@@ -248,6 +249,31 @@ model switches; an older one keeps only the weights needed at every step. Its me
 everything (`/gpu-offload/free`). With ComfyUI's legacy
 loader the Radeon is not used.
 
+## An Intel Arc card beside an NVIDIA card
+
+The same as with a Radeon: ComfyUI runs on the NVIDIA card, and the Arc card holds what does not fit, through
+VRAMShare's park library. Set VRAMShare up first: its Intel page
+([docs/arc.md](https://github.com/Cinderella-Man/vramshare/blob/main/docs/arc.md), "Try it" steps 3 and 4, then "A
+model too big for the NVIDIA card", steps 1 and 2). Then start ComfyUI with the park library's folder:
+
+```bash
+GPU_OFFLOAD_AMD=~/vramshare/tools/amd/park python main.py
+```
+
+Expected in the log, the first time a model does not fit (the package calls the Arc card "the AMD card"):
+
+```
+ComfyUI-GPU-Offload: amd Intel(R) Arc(tm) B580 Graphics (BMG G21) (it writes into the working card) -> cuda:0 at 5.4 GB/s, system RAM 6.7 GB/s
+```
+
+On a reader's Tesla P100 16 GB with an Arc B580 12 GB and 18 GB of RAM, Chroma1-HD (17.8 GB) at 768x768: the Arc
+card held 11 GB of the model, every image was pixel for pixel the same as ComfyUI's own, and the speed was about
+level: 154 against 160 s an image, 206 against 239 s right after a prompt change, 155 against 152 s the image after
+([results](docs/results.md#a-tesla-p100-with-an-intel-arc-b580)). The Tesla P100's own computing (12.4 s a step) sets
+the pace there. A faster NVIDIA card beside an Arc card was not tested; with an RTX 3090 and a Radeon the gains were
+larger (above). The model file was on a hard disk, so ComfyUI needed `--fast-disk` (see
+[If something does not match](#if-something-does-not-match)).
+
 ## If something does not match
 
 - **`is not what this version expects; doing nothing`**: your ComfyUI changed one of the two functions this package
@@ -255,6 +281,12 @@ loader the Radeon is not used.
 - **A speed line far below system RAM's**: those two cards have no direct path, or one sits behind the chipset. Leave
   that card out with `GPU_OFFLOAD_DEVICES`, or see [cards without CUDA P2P](#cards-without-cuda-p2p).
 - **Another program runs out of memory on one of the other cards**: raise `GPU_OFFLOAD_RESERVE_MB`.
+- **ComfyUI is killed while it loads a model** (the terminal says `Killed`, `sudo dmesg` says `Out of memory`), with
+  the model file on a hard disk: for a slow disk ComfyUI keeps the whole model in RAM, beside what this package puts
+  on the other card. Start ComfyUI with `--fast-disk`: it then reads the model from its file. On a machine with 18 GB
+  of RAM this was the only way Chroma1-HD (17.8 GB) loaded, with or without the package.
+- **An Intel Arc card is used for 1 GB and then called full**: the package is older than 0.3.2, which reads the Arc
+  card's free memory through VRAMShare's park library (and needs a park library from 2026-12-18 or later).
 - **Anything else**: start ComfyUI with `GPU_OFFLOAD=0`. If the problem stays, it is not this package.
 
 ## Undo

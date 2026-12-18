@@ -26,6 +26,7 @@ for pixel the same as ComfyUI's own** (compared with a script, every image of ev
   encoder, 25 steps at 1024x1024, cfg 1.
 - **Power**: every RTX 3090 limited to 250 W.
 
+<a id="an-amd-radeon-beside-an-rtx-3090"></a>
 ## An RTX 3090 with a Radeon RX 6800 XT
 
 | | |
@@ -267,6 +268,42 @@ H3 with 121 GB of RAM, the package on the chipset card alone (PCIe 4.0 x4): 18.3
 11.6 s and 0.65 s/it with the x8 card or RAM. With two cards the package now puts what is needed at every step on the
 faster one; before that change it ran at 1.01 it/s.
 
+## A Tesla P100 with an Intel Arc B580
+
+A reader's machine, lent to me ([VRAMShare issue 6](https://github.com/Cinderella-Man/vramshare/issues/6)), 2026-12-18:
+
+| | |
+|---|---|
+| CPU, RAM | AMD Ryzen 5 5500, 18 GB of RAM visible (the machine's own, no cgroup), 8 GB of swap |
+| Cards | Tesla P100 16 GB (ComfyUI's card) and Arc B580 12 GB, each in a PCIe 3.0 x8 slot wired to the CPU |
+| Disk | the models on a hard disk |
+| Software | NVIDIA 580.196.07 with VRAMShare's `nvidia-drm`, Intel's `xe` with VRAMShare's `xe_nv_peer`; ComfyUI v0.49.0, PyTorch 2.14.1+cu126 (the last with the Tesla P100), ComfyUI-GPU-Offload 0.3.2 |
+| Workflow | Chroma1-HD (bf16, 17.8 GB), T5-XXL fp8, the Flux VAE; 768x768, 12 steps, cfg 4 with a negative prompt, euler. ComfyUI computes in fp32 on the Tesla P100, which has no bf16 |
+
+Measured as above (page cache dropped, ComfyUI started anew for each row), with 2 or 3 images a row: each image
+takes about 2.5 minutes on this card.
+
+| | ComfyUI alone | With the Arc B580 |
+|---|---|---|
+| ComfyUI's defaults | killed for lack of memory while loading the first image | the same |
+| With `--fast-disk`, the same prompt: the first image | 430.0 s, 24.4 GB read from disk | 532.8 s and 444.4 s (two rows), 24.4-25.2 GB |
+| The same prompt: the next image | 159.8 s, 0.86 GB | **153.9 s**, 0.26 GB |
+| A new prompt each image: the first | 437.4 s, 25.1 GB | 442.0 s, 25.1 GB |
+| The second | 239.4 s, 7.7 GB | **205.9 s**, 4.5 GB |
+| The third | 152.2 s, nothing read | 154.8 s, 0.13 GB |
+| Seconds per step while sampling | 12.4-12.7 | 12.2-12.5 |
+
+- **The Arc card held 11.3 GB**: Intel's driver counted 11,285 MiB of its memory held by ComfyUI; the package's stats
+  showed 1.8 GB of weights needed at every step and 9.6 GB of copies for model switches. It wrote into the Tesla P100
+  at 5.4 GB/s; RAM reached it at 6.7.
+- **Every image was pixel for pixel the same** as ComfyUI's alone (6 compared).
+- **Why so little:** the Tesla P100's own computing takes 12.4 s a step, which hides the copies, and once the model is
+  loaded, 18 GB of RAM keeps the rest in the disk cache. The Arc card saves the disk reads after a prompt change.
+- **ComfyUI's defaults:** with the model file on a hard disk ComfyUI keeps the whole model in RAM (17 GB, plus the
+  text encoder's 4.5 GB), swapped onto the same hard disk, and the kernel killed it while it loaded. With the package
+  it did the same, because ComfyUI's copy in RAM comes on top of what the package puts on the Arc card.
+  `--fast-disk` made both sides run.
+
 ## On the way
 
 - **The copy has to run on the working card.** PyTorch runs a copy between two cards on the source card, which
@@ -279,12 +316,15 @@ faster one; before that change it ran at 1.01 it/s.
   first copy raced it. The package now fills the working card first and copies from there.
 - **Quantized models.** The copies for model switches first left out H3's int8 weights (their scales are made at
   load, not read from the file); counted by their codes, the cached share went from 4.8 to 32 GB.
+- **An Intel Arc card looked full.** The package read the other card's free memory from amdgpu's counters, which an
+  Intel card does not have, so it took the Arc B580 for full after the first gigabyte. 0.3.2 asks VRAMShare's park
+  library instead.
 
 ## Not tested
 
 - Two AMD Radeon cards (ROCm).
-- A Radeon and an NVIDIA card both on the CPU's lanes. VRAMShare's copy test on a reader's AM5 board measured the
-  NVIDIA card reading the Radeon at 13 GB/s, as fast as RAM, but ComfyUI was not run there.
+- An Intel Arc card beside an NVIDIA card faster than the Tesla P100, an Arc A-series card, and the Arc card with a
+  model file on an NVMe disk.
 - NVIDIA's own driver itself; CUDA P2P was switched off through VRAMShare's layer instead.
 - Cards other than the RTX 3090, a working card smaller than 24 GB (only simulated), and video models.
 - ComfyUI versions other than v0.49.0.

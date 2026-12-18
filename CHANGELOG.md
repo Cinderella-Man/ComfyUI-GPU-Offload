@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 (2026-12-18)
+
+- An Intel Arc card beside an NVIDIA card works like a Radeon, through VRAMShare's park library (VRAMShare from
+  2026-12-18 on). Its free memory comes from the park library (`Park.vram_free()`), because an Intel card has none of
+  amdgpu's counters; before, the package took it for full after the first gigabyte. Tesla P100 + Arc B580, Chroma1-HD:
+  the Arc card held 11 GB, every image the same, about level in speed
+  ([results](docs/results.md#a-tesla-p100-with-an-intel-arc-b580)).
+- "If something does not match": ComfyUI killed for lack of memory while loading a model from a hard disk, and
+  `--fast-disk`.
+
 ## 0.3.1 (2026-12-18)
 
 - An AMD Radeon now also holds the copies for model switches (the weights that fit the working card, which ComfyUI

@@ -19,8 +19,9 @@ Settings (environment variables, read once when ComfyUI starts):
                                By default a card that copies much slower than system RAM (behind a chipset, next to a
                                working card on x16) holds nothing copied at every step, unless the model file is on a
                                hard disk; =0 uses it anyway
-  GPU_OFFLOAD_AMD=<folder>     also use an AMD Radeon card beside an NVIDIA one, through VRAMShare's park library
-                               (the folder of vramshare_park.py and libvramshare_park.so; VRAMShare's AMD guide first)
+  GPU_OFFLOAD_AMD=<folder>     also use an AMD Radeon or an Intel Arc card beside an NVIDIA one, through VRAMShare's
+                               park library (the folder of vramshare_park.py and libvramshare_park.so; VRAMShare's AMD
+                               or Arc page first)
   GPU_OFFLOAD_AMD_PUSH=0       the NVIDIA card reads the Radeon instead of the Radeon writing (slower across a chipset)
   GPU_OFFLOAD_SUBSETS=...      advanced: which of ComfyUI's pin kinds go to the other cards (default
                                weights,weights-fast)
@@ -38,7 +39,7 @@ import weakref
 
 import torch
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
