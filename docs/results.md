@@ -125,9 +125,9 @@ library with single frees). The same rows, the package only, against the ComfyUI
 | 24 GB | 11.59 | 12.04 | **11.68** (11.66-11.71): level | 0 |
 | 16 GB | 17.25 | 16.04 | **11.79** (11.75-11.81): 1.46x | 0 |
 | 12 GB | 47.71 (38.96-111.88) | 16.21 | **12.10** (12.09-12.15): 3.9x on the median | 0 |
-| 8 GB (4 images) | 58.66 | 17.04 | **14.06** (13.14-14.15): 4.2x | 0.3 GB |
-| 16 GB, a new prompt each image (4 images) | 52.19 | 49.70 | **24.35** (23.87-24.91): 2.1x | 11.4 GB |
-| 32 GB, a new prompt each image (4 images) | 41.81 | 41.81 | **17.14** (16.53-17.14): 2.4x | 0 |
+| 8 GB (4 images) | 58.66 | 17.04 | 14.06 (13.14-14.15): wrong (below) | 0.3 GB |
+| 16 GB, a new prompt each image (4 images) | 52.19 | 49.70 | 24.35 (23.87-24.91): wrong (below) | 11.4 GB |
+| 32 GB, a new prompt each image (4 images) | 41.81 | 41.81 | 17.14 (16.53-17.14): wrong (below) | 0 |
 
 576 copies kept on the Radeon; at 8 GB one gave way to the weights needed at every step. The first image takes longer
 while the Radeon fills: 68-89 s, 163 s at 12 GB (ComfyUI alone about 60 s). Every image identical (30 compared).
