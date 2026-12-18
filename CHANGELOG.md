@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.2 (unreleased)
+
+- **A card slower than the disk is left out.** With an RTX 3060 12 GB working and an RTX 3090 behind the chipset
+  (NVIDIA's own driver, through VRAMShare's CUDA layer), 0.4.1 was 1.9-3.2x slower than ComfyUI alone with MiniMax
+  H3: ComfyUI reads the part of the model that fits neither the card nor its pinned RAM from the file at every step,
+  and 0.4.1 took those reads for copies for model switches and fed every step from the 3090, which handed them over
+  at about 1.5 GB/s while this NVMe gives 3.4-3.8. 0.4.2 times its copies from each card with CUDA events while
+  ComfyUI works, and a card much slower than system RAM keeps copies only while it beats ComfyUI's own reads of the
+  model file; otherwise ComfyUI reads those weights itself. That pair is now level with ComfyUI alone; the X570 rows,
+  where the chipset RTX 3090 hands copies over at 6.5 GB/s against 1.8 from the disk, are unchanged. The stats give
+  `copy_gbps_timed` and `file_read_gbps`.
+- Two GeForce cards on NVIDIA's own driver, through VRAMShare's CUDA layer: the log said the other card's copies go
+  through system RAM, while the layer carried them card to card. It now says which.
+
 ## 0.4.1 (2026-12-18)
 
 - **ComfyUI on a Radeon runs a model much bigger than the card**, and an NVIDIA card holding the rest makes it 1.9x

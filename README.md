@@ -160,7 +160,7 @@ What does not get faster:
 | Your cards | This package |
 |---|---|
 | NVIDIA cards with CUDA P2P: two Tesla V100s, or GeForce cards on [the P2P guide](https://github.com/Cinderella-Man/how-to-enable-p2p-on-nvidia-gpus)'s patched driver | **works** as it is: two and three RTX 3090s, also with one behind the board's chipset (patched driver 620.73.04) |
-| GeForce cards on NVIDIA's own driver, cards of different generations, any two cards on an Intel Core CPU | **works through VRAMShare's CUDA layer** ([below](#cards-without-cuda-p2p)). Tested by switching CUDA P2P off on my machine, not yet on NVIDIA's own driver |
+| GeForce cards on NVIDIA's own driver, cards of different generations, any two cards on an Intel Core CPU | **works through VRAMShare's CUDA layer** ([below](#cards-without-cuda-p2p)): two RTX 3090s with CUDA P2P switched off, level with ComfyUI alone; an RTX 3060 on NVIDIA's own driver with an RTX 3090 behind the chipset, level (that card is slower than the NVMe there, so the package leaves it out) |
 | Two or more AMD Radeon cards (ROCm) | written for, **not tested**. ROCm lets Radeons reach each other directly when Resizable BAR is on |
 | An NVIDIA card and an AMD Radeon card | **works through VRAMShare** ([below](#an-amd-radeon-beside-an-nvidia-card)), ComfyUI on either card: RTX 3090 with Radeon RX 6800 XT, also two RTX 3090s holding for the Radeon; images and video |
 | An NVIDIA card and an Intel Arc B-series card (Arc B580, B570, Arc Pro B50 / B60) | **works through VRAMShare** ([below](#an-intel-arc-card-beside-an-nvidia-card)): Tesla P100 with Arc B580, about level in speed there |
@@ -194,8 +194,11 @@ ComfyUI-GPU-Offload: cuda:2 NVIDIA GeForce RTX 3090 -> cuda:0 at 13.3 GB/s, syst
 ```
 
 A card much slower than system RAM has no direct path to the working card, or sits in a slow slot. Below 0.8 times
-system RAM's speed the line says so. Such a card holds only the copies for model switches, which would otherwise be
-read from the disk again. It holds what is copied in at every step only for a model file on a hard disk.
+system RAM's speed the line says so. Such a card holds the copies of weights ComfyUI would otherwise read from the
+model file again (the copies for model switches, and with a working card much smaller than the model, part of what it
+reads at every step), but only while it hands them over faster than ComfyUI reads the file: the package times its
+copies while ComfyUI works. When the card is slower than the disk, a line says so and ComfyUI reads those weights
+itself. RAM's share of what is copied in at every step goes to such a card only for a model file on a hard disk.
 
 ComfyUI runs on its first card. To pick another, start it with `--default-device 1` (not `--cuda-device 1`, which
 hides the other cards from ComfyUI and from this package). Every other card is used for storage, and keeps working
@@ -240,7 +243,11 @@ LD_LIBRARY_PATH=~/vramshare/tools/cuda-layer/lib VRAMSHARE_CUDA_IPC=1 python mai
 
 `--disable-cuda-malloc` is the faster choice through the layer (level with RAM, against 2 % slower without it).
 On my machine, with CUDA P2P switched off, H3 took 19.5 s per image with the copies through system RAM, 11.6 s
-through the layer, and 11.6 s with ComfyUI alone.
+through the layer, and 11.6 s with ComfyUI alone. On NVIDIA's own driver, an RTX 3060 working with an RTX 3090 behind
+the B550 chipset: the layer carries the copies (3.3 GB/s, NVIDIA's own 2.8), but that card is slower than the NVMe, so
+the package leaves it out and ComfyUI runs as fast as alone (0.4.1 was 1.9-3.2x slower there:
+[report](reports/ryzen9-3900x_msi-mpg-b550-gaming-plus_rtx3060_rtx3090-chipset.md)). Without the layer the package
+cannot use the other card at all, says so, and leaves it out.
 
 ## An AMD Radeon beside an NVIDIA card
 

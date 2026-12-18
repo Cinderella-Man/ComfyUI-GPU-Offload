@@ -437,6 +437,27 @@ CUDA P2P switched off on my machine with VRAMShare's CUDA layer (`VRAMSHARE_CUDA
 
 Without a direct path the package makes ComfyUI 1.7 times slower here; through the layer it is level again.
 
+## NVIDIA's own driver: an RTX 3060 working, an RTX 3090 behind the chipset
+
+2026-12-18, the B550 board, NVIDIA's closed 580.178.04 (no CUDA P2P between GeForce cards), the copies through
+VRAMShare's CUDA layer as the README says; ComfyUI on the RTX 3060 12 GB (`--default-device 1`), the RTX 3090 behind
+the chipset (PCIe 3.0 x4). H3 as above, seconds per image (images 2-4):
+
+| | ComfyUI alone | alone, the text encoder on the 3090 | 0.4.1 | 0.4.2 |
+|---|---|---|---|---|
+| 32 GB of RAM | 22.73-22.94 | 22.85-22.96 | 57.63-59.73: 2.6x slower | **22.62-22.65** |
+| 32 GB, a new prompt each image | 42.74-44.26 | 49.72-57.11 | 80.51-80.73: 1.9x slower | **43.32-43.55** |
+| 16 GB of RAM | 51.92-52.03 | 63.59-63.82 | 161.97-165.96: 3.2x slower | **52.80-52.84** |
+
+The 3090 copies into the 3060 at 3.3 GB/s on an idle machine, about 1.5 GB/s while ComfyUI works, and this NVMe gives
+ComfyUI the same weights at 3.4-3.8 GB/s. A 12 GB card with a 34 GB model has more left over than ComfyUI pins in RAM,
+and ComfyUI reads that remainder from the file at every step; 0.4.1 kept it on the 3090 as if it were copies for
+model switches and fed each step from there. 0.4.2 times each card's copies while ComfyUI works and leaves a card out
+when it is slower than the model file: level here, and the X570 rows where the chipset 3090 holds copies are
+unchanged (two 3090s, 16 GB: 14.52 s with 0.4.2, 14.52-14.53 with 0.4.1; three cards, a new prompt each image:
+18.86-18.87 against 18.87). With the add-on off, the layer loaded costs nothing (22.64-22.70 s). Every image the same
+as ComfyUI alone's. [Report](../reports/ryzen9-3900x_msi-mpg-b550-gaming-plus_rtx3060_rtx3090-chipset.md).
+
 ## A card behind the chipset
 
 H3 with 121 GB of RAM, the package on the chipset card alone (PCIe 4.0 x4): 18.32 s per image, 1.32 s/it, against
@@ -497,6 +518,10 @@ takes about 2.5 minutes on this card.
 - **A full Radeon spilled into system RAM.** When its video memory is full, amdgpu hands out system RAM for new
   memory without an error, and 0.3.1 kept adding copies there (about 40 GB with a new prompt each image), outside the
   test's RAM limit. 0.4.0 caps what it puts on an AMD card at the video memory free at the start.
+- **A small working card fed every step from a slow card.** With an RTX 3060 and H3, ComfyUI reads part of the
+  model from the file at every step; 0.4.1 took those reads for copies for model switches and served them from a 3090
+  slower than the disk: 1.9-3.2x slower than ComfyUI alone. 0.4.2 times each card's copies while ComfyUI works and
+  keeps copies on a slow card only while it beats the model file.
 - **ComfyUI on the Radeon left the 3090 unused**, twice: the park library's landing slots were made when the first
   weight did not fit, by then in a Radeon full of the model (amdgpu put them in system RAM); and ComfyUI runs in
   PyTorch's inference mode, where a slice of a placeholder tensor forgets the placeholder, so the park library found no
@@ -504,12 +529,13 @@ takes about 2.5 minutes on this card.
 
 ## Not tested
 
-- Two AMD Radeon cards (ROCm): there is one AMD card here.
+- Two AMD Radeon cards (ROCm).
 - An Intel Arc card beside an NVIDIA card faster than the Tesla P100, an Arc A-series card, and the Arc card with a
   model file on an NVMe disk.
-- NVIDIA's own driver itself; CUDA P2P was switched off through VRAMShare's layer instead.
-- Cards other than the RTX 3090 and the Radeon RX 6800 XT, a working card smaller than 24 GB (only simulated),
-  and videos longer or larger than 3 s at 832x480.
+- NVIDIA's own driver with a card in a CPU slot beside the working card (the RTX 3060 + 3090 test had the 3090
+  behind the chipset, slower than the NVMe).
+- Cards other than the RTX 3090, RTX 3060, Tesla P100, Arc B580 and Radeon RX 6800 XT; videos longer or larger than
+  3 s at 832x480.
 - ComfyUI versions other than v0.49.0.
 - Runs longer than an hour. The longest: 60 images in 50 minutes (RTX 3090 + Radeon, 12 GB of RAM, a new prompt for
   each image): median 44.1 s, the same in every ten images, no driver errors, ComfyUI's memory steady; six images took

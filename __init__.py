@@ -53,6 +53,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 DEFAULT_SUBSETS = ("weights", "weights-fast")
 TAG = "_gpu_offload"            # attribute on a buffer kept on another card: the card it is on (torch.device, ParkCard)
 FILL_TAG = "_gpu_offload_fill"  # attribute on a model weight: its cached copy on another card
+LOAD_TAG = "_gpu_offload_load"  # attribute on a model weight: the model load (GPUOffload.loads) of its last refill
+STREAM_TAG = "_gpu_offload_step"  # attribute on a model weight: ComfyUI copies it in at every step (see _refill)
 HARD_DISK = ", a hard disk"      # the end of _slow_disk()'s answer for a rotating disk
 
 
@@ -75,6 +77,17 @@ class ParkCard:
 
 def _is_park(d):
     return isinstance(d, ParkCard)
+
+
+def _cuda_layer():
+    """True when VRAMShare's CUDA layer is in this process: it is a libcuda.so.1 of its own that passes calls on to
+    NVIDIA's, so two different libcuda files are mapped. CUDA then still says two GeForce cards cannot reach each other
+    (the layer tells only NCCL otherwise), but the layer carries the copies between them."""
+    try:
+        with open("/proc/self/maps") as f:
+            return len({line.split()[-1] for line in f if "/libcuda.so" in line}) > 1
+    except OSError:
+        return False
 
 
 def _nvidia_indices():
@@ -271,6 +284,12 @@ class GPUOffload:
         self.fills = []              # [weakref(weight), nbytes, device, park address or 0]: cached refills, oldest first
         self.filled = {}             # str(device) -> bytes of cached refills
         self.uses = {}               # id(weight) -> [weakref(weight), how many times it was refilled]
+        self.loads = 0               # ComfyUI's model loads so far (load_models_gpu): a sampler, a text encoder, a VAE
+        self.slow_said = set()       # the cards already logged as slower than the model file (on_model_load)
+        self.timing = []             # (card, bytes, CUDA event before, after): copies being timed (_time_copy)
+        self.in_use = {}             # card -> [bytes, seconds] of the copies timed so far
+        self.timed = 0               # copies timed so far
+        self.fills_cards_seen = set()  # the cards holding copies at the last model load
         self.paths = {}              # copy path -> [calls, bytes]: where the copies into the card came from
         self.pokes = {}              # device index -> [tensor, last poke time]
         self.amd_dir = os.environ.get("GPU_OFFLOAD_AMD", "").strip()
@@ -285,7 +304,8 @@ class GPUOffload:
                        "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0, "ram_first_pinned": 0,
                        "slow_card_skipped": 0, "refills_evicted_for_hotter": 0, "pin_alloc_retries": 0,
                        "park_fetches_waited": 0, "park_fetches_queued": 0, "park_wait_switches": 0,
-                       "refills_moved_faster": 0}
+                       "refills_moved_faster": 0, "per_step_weights": 0, "left_to_comfyui": 0,
+                       "copies_freed_slower_than_file": 0}
         self.early_parks = []        # ROCm: the NVIDIA cards' park libraries, set up when ComfyUI starts (below)
         if self.amd_dir and getattr(torch.version, "hip", None):
             # Their landing buffers live in the AMD card's video memory, which ComfyUI fills with the model before the
@@ -353,7 +373,8 @@ class GPUOffload:
             why = self.rt.grant(d.index, work.index)
             self.rt.granted[(d.index, work.index)] = why
             if why:
-                log.info("ComfyUI-GPU-Offload: %s: %s; its copies go through system RAM", d, why)
+                log.info("ComfyUI-GPU-Offload: %s: %s; %s", d, why, "VRAMShare's CUDA layer carries its copies"
+                         if _cuda_layer() else "its copies go through system RAM")
             try:
                 src = torch.randint(0, 255, (size,), dtype=torch.uint8, device=d)
                 gbps, ok = self._copy_gbps(src, work)
@@ -595,11 +616,14 @@ class GPUOffload:
                 busy.add(dev.index)
         return busy
 
-    def _pick(self, size, slowest_first=False, park_ok=None):
-        """The first card (fastest first) with room for size bytes; a park card only when park_ok(card) says so."""
+    def _pick(self, size, slowest_first=False, park_ok=None, ok=None):
+        """The first card (fastest first) with room for size bytes; a park card only when park_ok(card) says so, any
+        card only when ok(card) does (when given)."""
         busy = self._busy_devices()
         for d, _ in (reversed(self.devices) if slowest_first else self.devices):
             if _is_park(d) and (park_ok is None or not park_ok(d)):
+                continue
+            if ok is not None and not ok(d):
                 continue
             if not _is_park(d) and d.index in busy:
                 continue
@@ -645,10 +669,11 @@ class GPUOffload:
             log.info("ComfyUI-GPU-Offload: freed %.2f GB of models not in use", freed / 1e9)
         return freed
 
-    def _drop_fills(self, size, device=None, below=None):
+    def _drop_fills(self, size, device=None, below=None, which=None):
         """Cached refills give way to pins: a pin is used at every step, a refill only when a model comes back. The
         least used go first (then the oldest); with `below`, only those used fewer times than that. On a park card
-        each one is given back with the park library's single free, once the copies using it are done."""
+        each one is given back with the park library's single free, once the copies using it are done. With
+        `which`, only the copies for which which(weight, card) is true."""
         freed, amd_ptrs, drop = 0, [], set()         # amd_ptrs: (park card, address)
         alive = []
         for i, f in enumerate(self.fills):
@@ -659,7 +684,7 @@ class GPUOffload:
                     amd_ptrs.append((f[2], f[3]))
                 drop.add(i)
                 continue
-            if device is None or f[2] == device:
+            if (device is None or f[2] == device) and (which is None or which(w, f[2])):
                 alive.append((self._uses(w, bump=False), i))
         for u, i in sorted(alive):
             if freed >= size or (below is not None and u >= below):
@@ -709,6 +734,104 @@ class GPUOffload:
             path = _weight_file(key) if key is not None else None
             return bool(path) and (_slow_disk(path) or "").endswith(HARD_DISK)
         return True
+
+    def _gbps_of(self, d):
+        """The copy speed measured at the start for card d into the working card (GB/s), or None."""
+        if _is_park(d):
+            return d.gbps
+        return next((g for c, g in (self.devices or []) if c == d), None)
+
+    FILE_READS = ("refill from file", "file -> card (no pin)")
+
+    def _file_rate(self):
+        """Bytes per second of ComfyUI's own reads of the model file into the working card so far (as timed on its
+        thread: the page cache or the disk), or None before 0.5 s of them."""
+        n = t = 0
+        for k in self.FILE_READS:
+            c = self.paths.get(k)
+            if c:
+                n, t = n + c[1], t + c[2]
+        return n / t if t >= 0.5 else None
+
+    def _time_copy(self, d, n, stream, copy):
+        """Runs copy() (a copy of n bytes from card d into the working card, queued on `stream`) between two CUDA
+        events, so its real speed while ComfyUI works is known (_speed_in_use). A copy of 16 MB or more, at most 256
+        waiting to be read."""
+        if len(self.timing) >= 256:
+            self._collect_timing()
+        if n < 2**24 or len(self.timing) >= 256:
+            return copy()
+        s = stream or torch.cuda.current_stream(self.work)
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record(s)
+        copy()
+        e1.record(s)
+        self.timing.append((str(d), n, e0, e1))
+        self.timed += 1
+        if self.timed % 32 == 0:
+            self._collect_timing()
+
+    def _collect_timing(self):
+        """Adds the timed copies that are done to in_use (at each model load, and every 32 timed copies)."""
+        done = []
+        for i, (k, n, e0, e1) in enumerate(self.timing):
+            if e1.query():
+                m = self.in_use.setdefault(k, [0, 0.0])
+                m[0] += n
+                m[1] += e0.elapsed_time(e1) / 1000
+                done.append(i)
+        if done:
+            done = set(done)
+            self.timing = [x for i, x in enumerate(self.timing) if i not in done]
+
+    def _speed_in_use(self, d):
+        """GB/s of the copies from card d into the working card timed so far (_time_copy), or None before 1 GB."""
+        m = self.in_use.get(str(d))
+        return m[0] / m[1] / 1e9 if m and m[0] >= 1e9 and m[1] > 0 else None
+
+    def _refill_ok(self, d, key=None):
+        """Whether card d keeps copies of weights that ComfyUI otherwise reads from the model file: the copies for
+        model switches, and with a working card much smaller than the model the weights read at every step (they
+        fit neither the card nor the RAM ComfyUI pins). A card not much slower than system RAM does. A slower one
+        only while its copies, timed as ComfyUI works (or measured at the start, before 1 GB of them), are faster
+        than ComfyUI's own reads of the file so far; always for a file on a hard disk, or with
+        GPU_OFFLOAD_RAM_FIRST=0. An RTX 3090 behind a B550 chipset, through VRAMShare's CUDA layer, measured 3.3
+        GB/s at the start but handed its copies over at 1.4-1.6 GB/s while ComfyUI read the file at about 3: with
+        an RTX 3060 working, 0.4.1 was 2.5-3.2x slower than ComfyUI alone there."""
+        gbps = self._gbps_of(d)
+        if gbps is None or not self._slow_card(d, gbps) or self.ram_first is False:
+            return True
+        rate = self._file_rate()
+        used = self._speed_in_use(d)
+        if rate is None or (used if used is not None else gbps) * 1e9 > rate:
+            return True
+        path = _weight_file(key) if key is not None else None
+        return bool(path) and (_slow_disk(path) or "").endswith(HARD_DISK)
+
+    def on_model_load(self):
+        """ComfyUI loads models (a sampler starts, a text encoder or a VAE runs): copies held by a card that should
+        not keep them (_refill_ok) are freed now, when no step is running; ComfyUI reads those weights itself."""
+        self.loads += 1
+        self._collect_timing()
+        if not self.fills:
+            return
+        with self.lock, self.pause():
+            n = len(self.fills)
+            self.fills_cards_seen = {f[2] for f in self.fills}
+            gone = {str(c) for c in self.fills_cards_seen if not self._refill_ok(c)}
+            if not gone:
+                return
+            self._drop_fills(float("inf"), which=lambda w, c: str(c) in gone and not self._refill_ok(c, w))
+            if n > len(self.fills):
+                self.counts["copies_freed_slower_than_file"] += n - len(self.fills)
+                for c in {f for f in self.fills_cards_seen if str(f) in gone and str(f) not in self.slow_said}:
+                    self.slow_said.add(str(c))
+                    used = self._speed_in_use(c)
+                    log.info("ComfyUI-GPU-Offload: %s copies into the working card at %.1f GB/s (%s), slower than "
+                             "ComfyUI reads the model file (%.1f GB/s): ComfyUI reads those weights itself",
+                             c, used if used is not None else (self._gbps_of(c) or 0),
+                             "timed while ComfyUI works" if used is not None else "measured at the start",
+                             (self._file_rate() or 0) / 1e9)
 
     def _drop(self, module, e):
         mp = module.__dict__.get("_pins", {}).get(e[1])
@@ -957,6 +1080,18 @@ class GPUOffload:
         key = tensors[0]
         fill = getattr(key, FILL_TAG, None)
         uses = self._uses(key)
+        # Copied in a second time while the same model stays loaded: ComfyUI reads this weight at every step (it fits
+        # neither the card nor the pinned RAM; a 12 GB card with a 34 GB model). Counted; kept, like any copy, only on a
+        # card that hands it over faster than ComfyUI reads the model file (_refill_ok).
+        if getattr(key, LOAD_TAG, None) == self.loads and not getattr(key, STREAM_TAG, False):
+            setattr(key, STREAM_TAG, True)
+            self.counts["per_step_weights"] += 1
+        setattr(key, LOAD_TAG, self.loads)
+        d = getattr(fill, TAG) if fill is not None else None
+        if (d is not None and not self._refill_ok(d, key)) or \
+                (d is None and not any(self._refill_ok(c, key) for c, _ in (self.devices or []))):
+            self.counts["left_to_comfyui"] += 1
+            return False                          # ComfyUI reads it from the file, as without this package
         if fill is not None:
             n = fill.numel()
             if self._nbytes(r2) < n:
@@ -967,7 +1102,7 @@ class GPUOffload:
                 self._count("cached refill on the %s card" % self._other_vendor(), n, t0)
             else:
                 self.poke(d)
-                self.rt.copy(r2, fill, n, stream)
+                self._time_copy(d, n, stream, lambda: self.rt.copy(r2, fill, n, stream))
                 self._count("cached refill", n, t0)
             self.counts["refill_hits"] += 1
             t1 = time.perf_counter()
@@ -1041,11 +1176,13 @@ class GPUOffload:
         with self.lock, self.pause():
             def park_ok(c):                       # a park card only if it frees singly (and is not slow)
                 return self._park_fills(c, key)
+            def ok(c):                            # not on a card slower than the model file
+                return self._refill_ok(c, key)
             # The fastest card with room: a refill is on the way to the first step after each model switch. Pins
             # still come first: they push refills out of a card they need (_pick_for_pin). (Slowest first before:
             # with a Radeon and a chipset 3090 beside the working 3090, 12 GB of RAM, 12.9 s against 11.7 with the
             # Radeon alone, the refills copied at 6.5 GB/s instead of 13.4.)
-            d = self._pick(n, park_ok=park_ok)
+            d = self._pick(n, park_ok=park_ok, ok=ok)
             if d is None and uses > 1:
                 # No room: a weight refilled more often than some kept ones takes the room of the least used of
                 # them, all of that use count at once (one wait for the copies): with the same prompt again, the
@@ -1053,7 +1190,7 @@ class GPUOffload:
                 # with a new prompt at every image every copy has the same count, and what is kept stays.
                 for c in (self.devices or []):
                     dev = c[0]
-                    if (_is_park(dev) and not park_ok(dev)) or \
+                    if (_is_park(dev) and not park_ok(dev)) or (ok is not None and not ok(dev)) or \
                             (not _is_park(dev) and dev.index in self._busy_devices()):
                         continue
                     least = min((self._uses(f[0](), bump=False) for f in self.fills
@@ -1062,7 +1199,7 @@ class GPUOffload:
                             self._drop_fills(float("inf"), device=dev, below=least + 1) > 0:
                         self.counts["refills_evicted_for_hotter"] += 1
                         break
-                d = self._pick(n, park_ok=park_ok)
+                d = self._pick(n, park_ok=park_ok, ok=ok)
             if d is None:
                 return True                       # no room: this refill stays a disk read, as without this package
             try:
@@ -1124,6 +1261,9 @@ class GPUOffload:
                 "copies": {k: {"calls": v[0], "gb": round(v[1] / 1e9, 3), "s": round(v[2], 2)}
                            for k, v in self.paths.items()},
                 "subsets": sorted(self.subsets),
+                "copy_gbps_timed": {k: round(v[0] / v[1] / 1e9, 2) for k, v in self.in_use.items() if v[1] > 0},
+                "copy_gb_timed": {k: round(v[0] / 1e9, 1) for k, v in self.in_use.items()},
+                "file_read_gbps": round(self._file_rate() / 1e9, 2) if self._file_rate() else None,
                 **self.counts,
             }
 
@@ -1249,6 +1389,15 @@ def _install():
     if comfy.memory_management.aimdo_enabled:
         comfy.pinned_memory.pin_memory = INSTANCE.pin_memory
         comfy.model_management.cast_to_gathered = INSTANCE.cast_to_gathered
+        orig_load = comfy.model_management.load_models_gpu
+
+        def load_models_gpu(*args, **kwargs):             # tells per-step weights from copies for model switches
+            try:
+                INSTANCE.on_model_load()
+            except Exception as e:
+                log.warning("ComfyUI-GPU-Offload: %s", e)
+            return orig_load(*args, **kwargs)
+        comfy.model_management.load_models_gpu = load_models_gpu
         log.info("ComfyUI-GPU-Offload %s: on; what does not fit the card goes to the other cards, %d MB kept free on "
                  "each", __version__, INSTANCE.reserve // 2**20)
     else:
