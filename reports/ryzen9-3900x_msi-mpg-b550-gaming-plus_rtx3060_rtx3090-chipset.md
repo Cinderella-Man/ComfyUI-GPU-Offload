@@ -4,14 +4,14 @@
 driver (no CUDA P2P between GeForce cards), the copies between them through
 [VRAMShare](https://github.com/Cinderella-Man/vramshare)'s CUDA layer. The 3090 copies into the 3060 at 3.3 GB/s on
 an idle machine, and at about 1.5 GB/s while ComfyUI works, slower than this machine's NVMe hands ComfyUI the same
-weights (3.4-3.8 GB/s). With MiniMax H3, 0.4.1 still used the 3090 and was **1.9-3.2x slower than ComfyUI alone**
+weights (3.4-3.8 GB/s). With MiniMax H3, 0.4.1 still used the 3090 and was **1.8-3.2x slower than ComfyUI alone**
 (58 s per image against 22.9 s with 32 GB of RAM, 164 s against 52 s with 16 GB). 0.4.2 leaves such a card out and is
 level with ComfyUI alone in every row. ComfyUI's own way to use the second card (its Select CLIP Device node: the text
 encoder on the 3090) was no faster either. Every image pixel for pixel the same as ComfyUI alone's.
 
 | | |
 |---|---|
-| Result | works, no gain: the 3090 behind this chipset is slower than the NVMe, so 0.4.2 leaves it out (0.4.1 was 1.9-3.2x slower) |
+| Result | works, no gain: the 3090 behind this chipset is slower than the NVMe, so 0.4.2 leaves it out (0.4.1 was 1.8-3.2x slower) |
 | CPU | AMD Ryzen 9 3900X, one socket |
 | Board | MSI MPG B550 GAMING PLUS (AMD B550 chipset), BIOS 1.E0; IOMMU in passthrough (`iommu=pt`) |
 | Cards | RTX 3060 12 GB, ComfyUI's card, in the CPU's x16 slot (PCIe 4.0 x16); RTX 3090 24 GB behind the chipset (PCIe 3.0 x4), power limit 250 W |
@@ -31,7 +31,7 @@ ComfyUI started anew for each row. Seconds per image, images 2-4, and what was r
 | | ComfyUI alone | ComfyUI alone, the text encoder on the 3090 | 0.4.1 | 0.4.2 |
 |---|---|---|---|---|
 | 32 GB of RAM, the same prompt | 22.94 / 22.73 / 22.86, 9.0 GB read | 22.96 / 22.85 / 22.91 | 57.63 / 59.73 / 59.73, nothing read: 2.6x slower | **22.64 / 22.65 / 22.62**, 8.4 GB read |
-| 32 GB, a new prompt each image | 42.74 / 43.89 / 44.26, 62-64 GB read | 51.24 / 49.72 / 57.11 | 80.69 / 80.51 / 80.73: 1.9x slower | **43.32 / 43.32 / 43.55**, 62 GB read |
+| 32 GB, a new prompt each image | 42.74 / 43.89 / 44.26, 62-64 GB read | 51.24 / 49.72 / 57.11 | 80.69 / 80.51 / 80.73: 1.8x slower | **43.32 / 43.32 / 43.55**, 62 GB read |
 | 16 GB of RAM, the same prompt | 52.00 / 51.92 / 52.03, 175 GB read | 63.82 / 63.59 / 63.61 | 161.97 / 165.96 / 165.59, nothing read: 3.2x slower | **52.80 / 52.81 / 52.84**, 177 GB read |
 
 The first image after ComfyUI starts: 44.1 s alone, 73.9 s with 0.4.1, 46.6 s with 0.4.2 (32 GB, the same prompt).

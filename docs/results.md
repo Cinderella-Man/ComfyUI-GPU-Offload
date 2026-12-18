@@ -446,7 +446,7 @@ the chipset (PCIe 3.0 x4). H3 as above, seconds per image (images 2-4):
 | | ComfyUI alone | alone, the text encoder on the 3090 | 0.4.1 | 0.4.2 |
 |---|---|---|---|---|
 | 32 GB of RAM | 22.73-22.94 | 22.85-22.96 | 57.63-59.73: 2.6x slower | **22.62-22.65** |
-| 32 GB, a new prompt each image | 42.74-44.26 | 49.72-57.11 | 80.51-80.73: 1.9x slower | **43.32-43.55** |
+| 32 GB, a new prompt each image | 42.74-44.26 | 49.72-57.11 | 80.51-80.73: 1.8x slower | **43.32-43.55** |
 | 16 GB of RAM | 51.92-52.03 | 63.59-63.82 | 161.97-165.96: 3.2x slower | **52.80-52.84** |
 
 The 3090 copies into the 3060 at 3.3 GB/s on an idle machine, about 1.5 GB/s while ComfyUI works, and this NVMe gives
@@ -520,7 +520,7 @@ takes about 2.5 minutes on this card.
   test's RAM limit. 0.4.0 caps what it puts on an AMD card at the video memory free at the start.
 - **A small working card fed every step from a slow card.** With an RTX 3060 and H3, ComfyUI reads part of the
   model from the file at every step; 0.4.1 took those reads for copies for model switches and served them from a 3090
-  slower than the disk: 1.9-3.2x slower than ComfyUI alone. 0.4.2 times each card's copies while ComfyUI works and
+  slower than the disk: 1.8-3.2x slower than ComfyUI alone. 0.4.2 times each card's copies while ComfyUI works and
   keeps copies on a slow card only while it beats the model file.
 - **ComfyUI on the Radeon left the 3090 unused**, twice: the park library's landing slots were made when the first
   weight did not fit, by then in a Radeon full of the model (amdgpu put them in system RAM); and ComfyUI runs in

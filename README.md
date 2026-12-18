@@ -245,7 +245,7 @@ LD_LIBRARY_PATH=~/vramshare/tools/cuda-layer/lib VRAMSHARE_CUDA_IPC=1 python mai
 On my machine, with CUDA P2P switched off, H3 took 19.5 s per image with the copies through system RAM, 11.6 s
 through the layer, and 11.6 s with ComfyUI alone. On NVIDIA's own driver, an RTX 3060 working with an RTX 3090 behind
 the B550 chipset: the layer carries the copies (3.3 GB/s, NVIDIA's own 2.8), but that card is slower than the NVMe, so
-the package leaves it out and ComfyUI runs as fast as alone (0.4.1 was 1.9-3.2x slower there:
+the package leaves it out and ComfyUI runs as fast as alone (0.4.1 was 1.8-3.2x slower there:
 [report](reports/ryzen9-3900x_msi-mpg-b550-gaming-plus_rtx3060_rtx3090-chipset.md)). Without the layer the package
 cannot use the other card at all, says so, and leaves it out.
 

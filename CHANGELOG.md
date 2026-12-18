@@ -3,7 +3,7 @@
 ## 0.4.2 (2026-12-18)
 
 - **A card slower than the disk is left out.** With an RTX 3060 12 GB working and an RTX 3090 behind the chipset
-  (NVIDIA's own driver, through VRAMShare's CUDA layer), 0.4.1 was 1.9-3.2x slower than ComfyUI alone with MiniMax
+  (NVIDIA's own driver, through VRAMShare's CUDA layer), 0.4.1 was 1.8-3.2x slower than ComfyUI alone with MiniMax
   H3: ComfyUI reads the part of the model that fits neither the card nor its pinned RAM from the file at every step,
   and 0.4.1 took those reads for copies for model switches and fed every step from the 3090, which handed them over
   at about 1.5 GB/s while this NVMe gives 3.4-3.8. 0.4.2 times its copies from each card with CUDA events while
