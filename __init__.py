@@ -393,11 +393,15 @@ class GPUOffload:
     def _free_bytes(self, d):
         if d == AMD:
             try:
-                total = int(open(self.amd_sysfs + "/mem_info_vram_total").read())
-                used = int(open(self.amd_sysfs + "/mem_info_vram_used").read())
                 # Room the park library got back from single frees is still counted as used by the card.
                 inside = self.park.reserved() - self.park.live() if getattr(self.park, "can_free", False) else 0
-                return total - used + inside
+                if self.amd_sysfs:
+                    total = int(open(self.amd_sysfs + "/mem_info_vram_total").read())
+                    used = int(open(self.amd_sysfs + "/mem_info_vram_used").read())
+                    return total - used + inside
+                # An Intel Arc card (no amdgpu counters): the Vulkan driver's memory budget, through the park library.
+                free = self.park.vram_free() if hasattr(self.park, "vram_free") else None
+                return 0 if free is None else free + inside
             except Exception:
                 return 0
         free, _ = torch.cuda.mem_get_info(d)
