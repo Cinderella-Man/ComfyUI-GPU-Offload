@@ -317,9 +317,10 @@ Two things outside this package stopped ComfyUI on ROCm with a model much bigger
 RX 6800 XT with ROCm 7.14), with or without it. From 0.4.1 on, when ComfyUI runs on ROCm, the package works around both
 and says so in the log:
 
-- **"Out of memory" with gigabytes of the card free.** ROCm keeps an open file for each memory allocation, and with
-  ComfyUI's dynamic VRAM H3 needed 1,240 of them; past the usual limit of 1,024 every further allocation failed. The
-  package raises ComfyUI's own limit to the system's maximum (as `ulimit -n` would before starting ComfyUI):
+- **"Out of memory" with gigabytes of the card free, or "Too many open files".** ROCm keeps an open file for each
+  memory allocation, and with ComfyUI's dynamic VRAM H3 needed 1,240 of them; past the usual limit of 1,024 every
+  further allocation failed. The package raises ComfyUI's own limit to the system's maximum (as `ulimit -n` would
+  before starting ComfyUI):
 
   ```
   ComfyUI-GPU-Offload: open-file limit raised from 1024 to 524288 (ROCm keeps one per memory allocation; a big model passes 1,024; GPU_OFFLOAD_ROCM_FIXES=0 leaves it)
@@ -335,8 +336,9 @@ and says so in the log:
   ComfyUI-GPU-Offload: int8 matmuls fail on AMD Radeon RX 6800 XT (...): ComfyUI dequantizes int8 weights there instead (GPU_OFFLOAD_ROCM_FIXES=0 leaves it)
   ```
 
-`GPU_OFFLOAD_ROCM_FIXES=0` leaves both as they are. ComfyUI without this package, on a single Radeon, still fails with
-such a model.
+`GPU_OFFLOAD_ROCM_FIXES=0` leaves both as they are. They run only where the package is on (another card beside the
+Radeon). On a single Radeon, `ulimit -n 65536` before `python main.py` avoids the first; the second is ComfyUI's
+[issue 17659](https://github.com/Comfy-Org/ComfyUI/issues/17659), with fixes proposed and not merged yet.
 
 ## An Intel Arc card beside an NVIDIA card
 
