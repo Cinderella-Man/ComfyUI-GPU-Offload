@@ -415,6 +415,8 @@ takes about 2.5 minutes on this card.
 - NVIDIA's own driver itself; CUDA P2P was switched off through VRAMShare's layer instead.
 - Cards other than the RTX 3090, a working card smaller than 24 GB (only simulated), and video models.
 - ComfyUI versions other than v0.49.0.
-- Long runs: the longest here was 6 images per row, about 80 rows in all (an hour-long run is on the way).
+- Runs longer than an hour. The longest: 60 images in 50 minutes (RTX 3090 + Radeon, 12 GB of RAM, a new prompt for
+  each image): median 44.1 s, the same in every ten images, no driver errors, ComfyUI's memory steady; six images took
+  55-124 s while ComfyUI's own reads from the disk slowed down (the same 49 GB read, the sampler's 7 s unchanged).
 - The cold start: the first image of a row took 0-10 s longer than without the package, twice 22-23 s longer (32 GB
   of RAM) and once 67 s longer (32 GB, two cards; not explained, not seen again).
