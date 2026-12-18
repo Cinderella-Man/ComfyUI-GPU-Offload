@@ -95,6 +95,8 @@ with 8 GB of RAM its own 16 GB nearly hold the rest. MiniMax H3 fits neither the
 reads it from the disk again at every step, and with the 3090 holding 23.5 GB of it, 16 GB of RAM is as fast as all of
 the machine's 121 GB. H3 runs on a Radeon from 0.4.1 on: before, ComfyUI on ROCm failed with it, with or without this
 package, and the package now works around both causes ([below](#comfyui-on-the-radeon-with-a-big-model)).
+The 3090 holds just as fast at its lowest power limit, 100 W (it drew 106 W; it is rated for 420 W):
+[the power test](docs/results.md#how-little-power-the-holding-card-needs).
 
 **Three cards** (the same board, a second RTX 3090 behind the chipset shown to ComfyUI too): 11.9 s with 12 GB of RAM
 and 11.6 s with 16 GB, level with the Radeon alone; with a new prompt for each image and 32 GB of RAM, 18.9 s against

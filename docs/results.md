@@ -26,7 +26,7 @@ a Radeon under ROCm, two runs of ComfyUI alone already differ slightly, and the 
   int8 fine-tune of 34 GB, the int8 Qwen3-VL 32B text encoder of 27 GB, 10 steps at 1024x1024. Qwen Image 2.1 text to
   image, ComfyUI's template `image_qwen_image_2_1_t2i` with the bf16 model of 14.2 GB, the int8 Qwen3-VL 8B text
   encoder, 25 steps at 1024x1024, cfg 1.
-- **Power**: every RTX 3090 limited to 250 W.
+- **Power**: every RTX 3090 limited to 250 W (lower in [the power test](#how-little-power-the-holding-card-needs)).
 
 <a id="an-amd-radeon-beside-an-rtx-3090"></a>
 ## An RTX 3090 with a Radeon RX 6800 XT
@@ -227,6 +227,35 @@ it had room for (18.1 GB copied in at every step, 5.4 GB of copies for model swi
 GB/s, below RAM's 13.6) held nothing. With the 3090 holding, 16 GB of RAM was as fast as all 121 GB. The images
 differ from ComfyUI alone's by 0.18 of 255 on average (at most 10); two runs of ComfyUI alone, with 16 GB and all of
 the RAM, differ by 0.33 (at most 46).
+
+### How little power the holding card needs
+
+2026-12-18 night, 0.4.2, the same run (MiniMax H3 on the Radeon, 16 GB of RAM), with only the CPU-slot RTX 3090 shown
+to the package. That card is rated for 420 W (450 W at most). I lowered its power limit step by step, then locked its
+clocks as well (`nvidia-smi -pl`, `-lgc`, `-lmc`), and read its draw once a second. Seconds per image (images 2-4) and
+the 3090's draw while it held:
+
+| The holding 3090 | Images 2-4 | Its draw | Its clocks and PCIe link |
+|---|---|---|---|
+| Limited to 250 W | 57.37, 55.10, 56.62 | 129-137 W on average (118-166) | core 1800 MHz, memory 9501 MHz, PCIe 4.0 x8 |
+| 150 W | 57.60, 55.14, 55.12 | about 135 W | the same |
+| **100 W, the lowest limit it accepts** | **57.59, 55.20, 55.16** | **106-107 W** | the core down to 210 MHz (the limit does it) |
+| 100 W, the core locked at 210 MHz | 74.83, 55.17, 55.13 | 105-106 W | the same |
+| 100 W, core 210 MHz, memory 5001 MHz | 64.29, 61.10, 55.09 | 77-79 W | PCIe 4.0 x8 |
+| 100 W, core 210 MHz, memory 810 MHz | 192.51, 106.26, 106.41 | 39 W | PCIe 2.0, 3.3 GB/s: left out |
+| 100 W, core 210 MHz, memory 405 MHz | 191.94, 106.35, 106.46 | 36 W | PCIe 1.0, 1.7 GB/s: left out |
+| ComfyUI alone (the 3090 not used) | 104.37, 103.24, 103.26 | | |
+
+At its 100 W minimum the 3090 held as fast as at 250 W: holding is moving data over PCIe, so the limit lowers its core
+clock and nothing else. With its memory clock locked at 5001 MHz as well it drew about 78 W; every step took as long
+as before (4.45 s), but two images of three took 6-9 s longer (one row only). At 810 or 405 MHz the card drops its PCIe
+link to 2.0 or 1.0 and hands data over slower than RAM (3.3 and 1.7 GB/s, against 13.7), and the package leaves it
+out. Left out, it still cost a little: 106.3-106.5 s per image against 103.2-103.3 with ComfyUI alone (3 % slower,
+167.6 GB read from the disk per image against 161.8), and in both rows the second image took 192 s; in the 405 MHz
+row its first steps took 26-41 s each, against 9 s, nearly all of it in ComfyUI's reads from the model file (a stack
+sampler, ten times a second). The cause is not found yet. The card draws 21 W idle, and 36-39 W at those clocks with
+the package holding nothing on it. ComfyUI alone ran as in the table above (the open-file limit raised in the shell,
+the int8 check as a separate file): 104.37 s against 104.51 there.
 
 ## Three cards: the Radeon and a chipset RTX 3090 beside the working 3090
 

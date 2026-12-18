@@ -126,6 +126,14 @@ pieces). With the Radeon holding what RAM cannot, every image takes the same tim
 same layers: 2.6-3.2 GB/s read direct, 0.6 GB/s through the page cache (GNU dd); on a faster, unencrypted disk ComfyUI
 alone reads faster and the gains get smaller.
 
+**How little power the holding 3090 needs** (2026-12-18 night, 0.4.2, H3 on the Radeon with 16 GB of RAM, only the
+CPU-slot 3090 shown to the package; that card is rated for 420 W): limited to 250 W it drew 129-137 W while holding,
+55.1-57.4 s per image; at its lowest limit, 100 W, it drew 106 W, its core down to 210 MHz, and gave 55.2-57.6 s, as
+fast. With its memory clock locked at 5001 MHz as well: about 78 W, 55.1-64.3 s. At 810 or 405 MHz memory its PCIe link
+drops to 2.0 or 1.0 (3.3 and 1.7 GB/s, below RAM's 13.7) and the package leaves it out: 106.3-106.5 s against ComfyUI
+alone's 103.2-104.4, 3 % slower, and the second image took 192 s in both rows (in ComfyUI's reads from the model file;
+the cause not found yet). Every number in [the results](../docs/results.md#how-little-power-the-holding-card-needs).
+
 **Video** (2026-12-18 evening, 0.4.1's code; the chipset 3090 hidden): MiniMax H3 text to video, 832x480, 73
 frames (about 3 s), 10 steps, the same models and settings. Seconds per video after the first:
 
