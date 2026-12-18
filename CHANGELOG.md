@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.2 (unreleased)
+## 0.4.2 (2026-12-18)
 
 - **A card slower than the disk is left out.** With an RTX 3060 12 GB working and an RTX 3090 behind the chipset
   (NVIDIA's own driver, through VRAMShare's CUDA layer), 0.4.1 was 1.9-3.2x slower than ComfyUI alone with MiniMax

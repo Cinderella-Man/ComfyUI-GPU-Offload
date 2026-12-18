@@ -43,7 +43,7 @@ import weakref
 
 import torch
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
@@ -797,7 +797,7 @@ class GPUOffload:
         than ComfyUI's own reads of the file so far; always for a file on a hard disk, or with
         GPU_OFFLOAD_RAM_FIRST=0. An RTX 3090 behind a B550 chipset, through VRAMShare's CUDA layer, measured 3.3
         GB/s at the start but handed its copies over at 1.4-1.6 GB/s while ComfyUI read the file at about 3: with
-        an RTX 3060 working, 0.4.1 was 2.5-3.2x slower than ComfyUI alone there."""
+        an RTX 3060 working, 0.4.1 was 1.9-3.2x slower than ComfyUI alone there."""
         gbps = self._gbps_of(d)
         if gbps is None or not self._slow_card(d, gbps) or self.ram_first is False:
             return True

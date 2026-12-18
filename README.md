@@ -184,7 +184,7 @@ git clone https://github.com/Cinderella-Man/ComfyUI-GPU-Offload
 Then restart ComfyUI. Expected in ComfyUI's log:
 
 ```
-ComfyUI-GPU-Offload 0.4.1: on; what does not fit the card goes to the other cards, 1024 MB kept free on each
+ComfyUI-GPU-Offload 0.4.2: on; what does not fit the card goes to the other cards, 1024 MB kept free on each
 ```
 
 The first time a model does not fit the card, one line per other card follows, with its speed and system RAM's:
