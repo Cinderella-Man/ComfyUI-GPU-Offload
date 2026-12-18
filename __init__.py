@@ -232,6 +232,7 @@ class GPUOffload:
         self.amd_push_wanted = os.environ.get("GPU_OFFLOAD_AMD_PUSH", "1") != "0"
         self.park = None             # vramshare_park.Park when an AMD card is used
         self.amd_sysfs = None        # its /sys/class/drm/cardN/device
+        self.amd_cap = None          # bytes of its video memory free when it was set up: the most this package takes
         self.counts = {"kept": 0, "to_ram": 0, "dropped": 0, "skipped_writable": 0, "pokes": 0,
                        "refills_cached": 0, "refill_hits": 0, "refills_dropped": 0, "ram_first_pinned": 0,
                        "slow_card_skipped": 0}
@@ -339,6 +340,10 @@ class GPUOffload:
                     break
             except OSError:
                 pass
+        # Its video memory only. When it is full, amdgpu puts new memory in system RAM without an error (an RX 6800 XT
+        # held 15 of its 16 GiB, then 0.3.1 put about 40 GB of model-switch copies in system RAM this way): never more
+        # than what was free at the start, whatever the park library allows.
+        self.amd_cap = self._amd_vram_free()
         try:
             size = 64 * 2**20
             src = self.park.empty_like(torch.empty(size, dtype=torch.uint8, device="meta"))
@@ -368,10 +373,29 @@ class GPUOffload:
             if not torch.equal(dst, pattern):
                 log.warning("ComfyUI-GPU-Offload: the AMD card is not used: its test copy came out wrong")
                 return None
+            self.park.free(src) if getattr(self.park, "can_free", False) else None
         except Exception as e:
             log.warning("ComfyUI-GPU-Offload: the AMD card is not used (%s)", e)
             return None
+        # Its memory is made ahead, in the background (~90 ms per GiB): with copies for model switches the package
+        # fills the card anyway, and the first image then does not wait for each piece.
+        if self.refills_on and self.amd_cap and hasattr(self.park, "reserve"):
+            try:
+                self.park.reserve(max(0, self.amd_cap - self.reserve))
+            except Exception as e:
+                log.info("ComfyUI-GPU-Offload: the AMD card's memory is made when needed (%s)", e)
         return gbps
+
+    def _amd_vram_free(self):
+        """Free video memory on the AMD card (every process counted): amdgpu's counters, else the park library's
+        (Vulkan's budget: an Intel Arc card); None if unknown."""
+        try:
+            if self.amd_sysfs:
+                return int(open(self.amd_sysfs + "/mem_info_vram_total").read()) - \
+                    int(open(self.amd_sysfs + "/mem_info_vram_used").read())
+            return self.park.vram_free() if hasattr(self.park, "vram_free") else None
+        except Exception:
+            return None
 
     def _amd_copy(self, dst, src, nbytes, stream):
         if self.park.push:
@@ -394,15 +418,17 @@ class GPUOffload:
     def _free_bytes(self, d):
         if d == AMD:
             try:
-                # Room the park library got back from single frees is still counted as used by the card.
-                inside = self.park.reserved() - self.park.live() if getattr(self.park, "can_free", False) else 0
-                if self.amd_sysfs:
-                    total = int(open(self.amd_sysfs + "/mem_info_vram_total").read())
-                    used = int(open(self.amd_sysfs + "/mem_info_vram_used").read())
-                    return total - used + inside
-                # An Intel Arc card (no amdgpu counters): the Vulkan driver's memory budget, through the park library.
-                free = self.park.vram_free() if hasattr(self.park, "vram_free") else None
-                return 0 if free is None else free + inside
+                # Room in pieces the park library already made (made ahead, or got back from single frees) is
+                # counted as used by the card, and is free for this package.
+                live = self.park.live() if getattr(self.park, "can_free", False) else self.park.reserved()
+                inside = self.park.reserved() - live
+                free = self._amd_vram_free()         # amdgpu's counters, or Vulkan's budget (an Intel Arc card)
+                if free is None:
+                    return 0
+                room = free + inside
+                if self.amd_cap is not None:
+                    room = min(room, self.amd_cap - live)   # video memory only, never system RAM behind it
+                return room
             except Exception:
                 return 0
         free, _ = torch.cuda.mem_get_info(d)
@@ -646,10 +672,12 @@ class GPUOffload:
     def _nbytes(t):
         return t.numel() * t.element_size()
 
-    def _count(self, path, nbytes):
-        c = self.paths.setdefault(path, [0, 0])
+    def _count(self, path, nbytes, t0=None):
+        c = self.paths.setdefault(path, [0, 0, 0.0])
         c[0] += 1
         c[1] += int(nbytes)
+        if t0 is not None:
+            c[2] += time.perf_counter() - t0      # time ComfyUI's thread spent here (queueing, or waiting)
 
     def _tensors_bytes(self, tensors):
         try:
@@ -658,6 +686,7 @@ class GPUOffload:
             return 0
 
     def cast_to_gathered(self, tensors, r, non_blocking=False, stream=None, r2=None):
+        t0 = time.perf_counter()
         # Every step: a buffer on another card into the working card, pulled on ComfyUI's offload stream.
         if r is not None and r2 is None and len(tensors) == 1 and getattr(tensors[0], TAG, None) is not None:
             src = tensors[0]
@@ -667,11 +696,11 @@ class GPUOffload:
             d = getattr(src, TAG)
             if d == AMD:
                 self._amd_copy(r, src, n, stream)
-                self._count("pin on the AMD card", n)
+                self._count("pin on the AMD card", n, t0)
                 return
             self.poke(d)
             self.rt.copy(r, src, n, stream)
-            self._count("pin on another card", n)
+            self._count("pin on another card", n, t0)
             return
         # First use: ComfyUI fills the working card's buffer r2 its own way (as for a weight without a pin), then
         # the working card copies r2 into the buffer r on the other card, both on the same stream, in order.
@@ -687,13 +716,13 @@ class GPUOffload:
             self.orig_cast_to_gathered(tensors, r2, non_blocking=non_blocking, stream=stream, r2=None)
             n = min(self._nbytes(r), self._nbytes(r2))
             self.rt.copy(r, r2, n, stream)
-            self._count("first fill of a pin on another card (file)", n)
+            self._count("first fill of a pin on another card (file)", n, t0)
             return
         # A weight that fits the card, (re)filled from its model file: in ComfyUI's fast-disk mode these are never
         # pinned, so each time a model comes back onto the card (another model had it, e.g. a text encoder) they
         # are read from disk again. Keep a copy on another card and refill from there.
         if r is None and r2 is not None and self.refills_on and self.devices and tensors and tensors[0] is not None:
-            if self._refill(tensors, r2, non_blocking, stream):
+            if self._refill(tensors, r2, non_blocking, stream, t0):
                 return
         if r is None:
             path = "file -> card (no pin)"
@@ -701,8 +730,10 @@ class GPUOffload:
             path = "RAM pin -> card" if r2 is None else "file -> RAM pin -> card"
         else:
             path = "other (%s, r2 %s)" % (r.device.type, None if r2 is None else r2.device.type)
-        self._count(path, self._tensors_bytes(tensors))
-        return self.orig_cast_to_gathered(tensors, r, non_blocking=non_blocking, stream=stream, r2=r2)
+        try:
+            return self.orig_cast_to_gathered(tensors, r, non_blocking=non_blocking, stream=stream, r2=r2)
+        finally:
+            self._count(path, self._tensors_bytes(tensors), t0)
 
     @staticmethod
     def _model_file_backed(tensors):
@@ -719,7 +750,7 @@ class GPUOffload:
                 return False
         return True
 
-    def _refill(self, tensors, r2, non_blocking, stream):
+    def _refill(self, tensors, r2, non_blocking, stream, t0=None):
         key = tensors[0]
         fill = getattr(key, FILL_TAG, None)
         if fill is not None:
@@ -729,18 +760,25 @@ class GPUOffload:
             d = getattr(fill, TAG)
             if d == AMD:
                 self._amd_copy(r2, fill, n, stream)
-                self._count("cached refill on the AMD card", n)
+                self._count("cached refill on the AMD card", n, t0)
             else:
                 self.poke(d)
                 self.rt.copy(r2, fill, n, stream)
-                self._count("cached refill", n)
+                self._count("cached refill", n, t0)
             self.counts["refill_hits"] += 1
             return True
         if not self._model_file_backed(tensors):
             return False
         n = min(self._nbytes(r2), self.mem.vram_aligned_size(list(tensors)))
-        self._count("refill from file", n)
         self.orig_cast_to_gathered(tensors, None, non_blocking=non_blocking, stream=stream, r2=r2)
+        self._count("refill from file", n, t0)
+        t1 = time.perf_counter()
+        try:
+            return self._keep_refill(key, r2, n, stream)
+        finally:
+            self._count("refill kept on another card", 0, t1)
+
+    def _keep_refill(self, key, r2, n, stream):
         with self.lock, self.pause():
             d = self._pick(n, slowest_first=True, amd=self._amd_fills(key))  # the AMD card only if it frees singly
             if d is None:
@@ -800,7 +838,8 @@ class GPUOffload:
                 "pins_gb": {k: round(v / 1e9, 3) for k, v in self.kept.items()},
                 "refills_gb": {k: round(v / 1e9, 3) for k, v in self.filled.items()},
                 "amd_live_gb": round(self.park.live() / 1e9, 3) if self.park is not None else None,
-                "copies": {k: {"calls": v[0], "gb": round(v[1] / 1e9, 3)} for k, v in self.paths.items()},
+                "copies": {k: {"calls": v[0], "gb": round(v[1] / 1e9, 3), "s": round(v[2], 2)}
+                           for k, v in self.paths.items()},
                 "subsets": sorted(self.subsets),
                 **self.counts,
             }
