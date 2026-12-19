@@ -1,0 +1,44 @@
+name: check
+
+# The add-on's checks, no GPU and no ComfyUI: every Python file compiles, a lint finds no undefined names or syntax
+# errors (one broken line makes ComfyUI skip the add-on at start), every link into this repository and into VRAMShare
+# resolves (tools/ci/check-links.py), and the version is one number in pyproject.toml, __init__.py, the CHANGELOG, the
+# README's startup line and the newest tag (tools/ci/check-version.py).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']   # a release: paths are not looked at for tags
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the release tags, for check-version.py
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: Cinderella-Man/vramshare
+          path: .vramshare
+          persist-credentials: false
+      - name: every file compiles
+        run: python3 -m py_compile $(git ls-files '*.py')
+      - name: no undefined names, no syntax errors
+        run: pipx run --spec ruff==0.17.8 ruff check --no-cache --select E9,F63,F7,F82 $(git ls-files '*.py')
+      - name: links
+        run: >-
+          python3 -I tools/ci/check-links.py . --as Cinderella-Man/ComfyUI-GPU-Offload
+          --other Cinderella-Man/vramshare=.vramshare
+      - name: one version everywhere
+        run: python3 -I tools/ci/check-version.py
