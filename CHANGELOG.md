@@ -4,12 +4,13 @@
 
 - **A card left out is let go.** On ROCm the package sets up every NVIDIA card when ComfyUI starts and leaves out one
   much slower than system RAM (an RTX 3090 at PCIe 1.0 speed beside an RX 6800 XT: 1.7 GB/s against 13.7). The card
-  still held its CUDA context and 192 MiB of the Radeon's memory: MiniMax H3 at 16 GB of RAM took 106.6-107.3 s per
-  image against 103.0-103.3 with ComfyUI alone, and read 167 GB from the disk per image against 161. With no model
-  file on a hard disk in ComfyUI's model folders the package now lets such a card go (VRAMShare's park library after
-  2026-12-19; an older one keeps it): 105.0-105.1 s, 164.8 GB ([results](docs/results.md#how-little-power-the-holding-card-needs)).
+  still held its CUDA context and 192 MiB of the Radeon's memory: MiniMax H3 at 16 GB of RAM took 106.1-107.3 s per
+  image against 103.4-104.8 with ComfyUI alone, and read 166-167 GB from the disk per image against 162. When neither
+  the model being loaded nor any file in ComfyUI's model folders is on a hard disk, the package now lets such a card go
+  (VRAMShare's park library after 2026-12-19; an older one keeps it): 104.8-105.8 s, 164-165 GB
+  ([results](docs/results.md#how-little-power-the-holding-card-needs)).
 - **The timing buffers go back** once the cards are timed: PyTorch kept the RAM test's 64 MiB of pinned RAM (and the
-  freed video memory) cached for the life of the process. In the run above 0.3 GB less read per image, the same time.
+  freed video memory) cached for the life of the process (no change measurable in the run above).
 
 ## 0.4.2 (2026-12-18)
 
