@@ -275,6 +275,27 @@ started (124 MiB of RAM after the card is let go). The image of about 190 s came
 too: it is not the package's. Rows taken hours apart drifted by about 1.5 s and 1.5 GB that night, so only rows taken in
 turn are compared here.
 
+### A card behind the chipset holding
+
+2026-12-20 morning, the same run: the second RTX 3090, behind the X570 chipset (PCIe 4.0 x4, 6.6 GB/s into the Radeon
+against RAM's 13.7), as the only NVIDIA card, at its normal clocks (250 W limit). 0.4.2 left it out: below 0.8 times
+RAM's speed, a rule measured the other way round (a Radeon behind a chipset parking for an NVIDIA working card, whose
+copy holds ComfyUI's thread). An NVIDIA card's copies into the Radeon run beside ComfyUI, and with a 34 GB model in 16 GB
+of RAM what it would hold comes from the disk, not from RAM. Now such a card is slow only below a fifth of RAM's speed:
+
+| | Images 2-4 | Read from the disk per image |
+|---|---|---|
+| Left out (0.4.2's rule; let go) | 106.09, 190.26, 188.93 | 164.2-165.0 GB |
+| Held, with `GPU_OFFLOAD_RAM_FIRST=0` (the card first) | 62.14, 61.27, 61.29 | 51.2-51.4 GB |
+| **Held, the new rule's defaults** (RAM first, the card for the rest) | **58.62, 55.59, 55.59** | **2.3-7.8 GB** |
+| The 3090 in the CPU slot (13.0 GB/s), for comparison (two rows of 3 images) | 57.15, 55.08; 57.17, 59.89 | 2.6-7.8 GB |
+| ComfyUI alone | 104.77, 103.77, 103.79 | 162.1-162.5 GB |
+
+1.9x ComfyUI alone, as fast as the 3090 in the CPU slot. Where the fifth comes from, the CPU-slot 3090 slowed by its
+memory clock and held with `GPU_OFFLOAD_RAM_FIRST=0`: at 3.3 GB/s (PCIe 2.0) 67.47-68.16 s per image, steady; at 1.7
+GB/s (PCIe 1.0) 92.7 to 166.3 s, steps flipping between 7.8, 9.2 and 14.9 s, worse than ComfyUI alone more often than
+not. A card at 1.7 GB/s is still let go.
+
 ## Three cards: the Radeon and a chipset RTX 3090 beside the working 3090
 
 The same board with every card shown to ComfyUI: the working RTX 3090 and the Radeon on the CPU's lanes, a second RTX

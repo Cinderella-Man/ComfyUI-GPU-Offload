@@ -196,7 +196,8 @@ ComfyUI-GPU-Offload: cuda:2 NVIDIA GeForce RTX 3090 -> cuda:0 at 13.3 GB/s, syst
 ```
 
 A card much slower than system RAM has no direct path to the working card, or sits in a slow slot. Below 0.8 times
-system RAM's speed the line says so. Such a card holds the copies of weights ComfyUI would otherwise read from the
+system RAM's speed the line says so (with ComfyUI on a Radeon, an NVIDIA card only below a fifth of it: its copies run
+beside ComfyUI, and what it holds would otherwise come from the disk). Such a card holds the copies of weights ComfyUI would otherwise read from the
 model file again (the copies for model switches, and with a working card much smaller than the model, part of what it
 reads at every step), but only while it hands them over faster than ComfyUI reads the file: the package times its
 copies while ComfyUI works. When the card is slower than the disk, a line says so and ComfyUI reads those weights
@@ -315,9 +316,11 @@ Expected in the log, the first time a model does not fit:
 ComfyUI-GPU-Offload: through VRAMShare: NVIDIA GeForce RTX 3090 (it writes into the working card) -> cuda:0 at 13.0 GB/s, system RAM 14.0 GB/s
 ```
 
-With two NVIDIA cards both hold what does not fit, each timed on its own (one log line each); a card that copies
-into the Radeon much slower than system RAM (one behind the chipset) holds nothing unless the model file is on a hard
-disk. `VRAMSHARE_PARK_NVIDIA=1` uses only the second one. Each NVIDIA card takes 192 MiB of the
+With two NVIDIA cards both hold what does not fit, each timed on its own (one log line each). A card behind the
+chipset holds too: an RTX 3090 there (6.6 GB/s into the Radeon, RAM 13.7) took MiniMax H3 at 16 GB of RAM to 55.6-58.6 s
+per image, against 106 s when 0.4.2 left it out
+([results](docs/results.md#a-card-behind-the-chipset-holding)). Only a card below a fifth of system RAM's speed holds
+nothing unless the model file is on a hard disk. `VRAMSHARE_PARK_NVIDIA=1` uses only the second one. Each NVIDIA card takes 192 MiB of the
 Radeon's memory for its landing buffer. A slow card is let go when neither the model being loaded nor any file in
 ComfyUI's model folders is on a hard disk: its landing buffer and its CUDA context go back (with a park library from
 VRAMShare after 2026-12-19; an older one keeps them), and the log says `so it is left out and let go`. A model loaded

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **With ComfyUI on a Radeon, an NVIDIA card behind the chipset holds again.** 0.4.2 left out every NVIDIA card that
+  copies into the Radeon below 0.8 times system RAM's speed, a rule measured the other way round (a slow Radeon's copy
+  holds ComfyUI's thread). An NVIDIA card's copies run beside ComfyUI, and with a model bigger than RAM what it holds
+  would otherwise be read from the disk: it now counts as slow only below a fifth of RAM's speed. MiniMax H3 at 16 GB
+  of RAM on an RX 6800 XT with an RTX 3090 behind the chipset (6.6 GB/s): 55.6-58.6 s per image, against 106-190 s left
+  out and 104 with ComfyUI alone ([results](docs/results.md#a-card-behind-the-chipset-holding)).
+
 - **A card left out is let go.** On ROCm the package sets up every NVIDIA card when ComfyUI starts and leaves out one
   much slower than system RAM (an RTX 3090 at PCIe 1.0 speed beside an RX 6800 XT: 1.7 GB/s against 13.7). The card
   still held its CUDA context and 192 MiB of the Radeon's memory: MiniMax H3 at 16 GB of RAM took 106.1-107.3 s per
