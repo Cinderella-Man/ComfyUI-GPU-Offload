@@ -427,6 +427,13 @@ class GPUOffload:
                      ("through VRAMShare:" if _is_park(d) else d), self._name(d), work, gbps, self.ram_gbps or 0, note)
         if not out:
             log.warning("ComfyUI-GPU-Offload: no other card to use; ComfyUI keeps using system RAM")
+        # The timing buffers go back. PyTorch keeps freed pinned RAM (the 64 MiB of the RAM test) and freed video memory
+        # cached for the life of the process; with a model much bigger than RAM the page cache lacks every MiB it holds.
+        try:
+            torch._C._host_emptyCache()
+        except Exception:
+            pass
+        torch.cuda.empty_cache()
         return out
 
     def _name(self, d):

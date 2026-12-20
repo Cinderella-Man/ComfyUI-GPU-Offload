@@ -8,6 +8,8 @@
   image against 103.0-103.3 with ComfyUI alone, and read 167 GB from the disk per image against 161. With no model
   file on a hard disk in ComfyUI's model folders the package now lets such a card go (VRAMShare's park library after
   2026-12-19; an older one keeps it): 105.0-105.1 s, 164.8 GB ([results](docs/results.md#how-little-power-the-holding-card-needs)).
+- **The timing buffers go back** once the cards are timed: PyTorch kept the RAM test's 64 MiB of pinned RAM (and the
+  freed video memory) cached for the life of the process. In the run above 0.3 GB less read per image, the same time.
 
 ## 0.4.2 (2026-12-18)
 
