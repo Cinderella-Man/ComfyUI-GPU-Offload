@@ -2,6 +2,8 @@
 """The version is one number everywhere a reader or ComfyUI sees it: pyproject.toml's `version` (what ComfyUI's
 manager shows), `__version__` in __init__.py (what the startup line prints), the newest heading of CHANGELOG.md, the
 startup line README.md quotes, and, when the checkout has tags, the newest tag v<version> (CI fetches them).
+A release's pull request names its version before the tag exists (the tag goes on the merged commit): with
+RELEASE_PENDING=1 (check.yml sets it for pull requests and pushes to main) a version newer than every tag passes.
 
   tools/ci/check-version.py [ROOT]          exit 1 on a mismatch
 """
@@ -31,7 +33,13 @@ found = {
 }
 out = subprocess.run(['git', '-C', root, 'tag', '-l', 'v*'], capture_output=True, text=True).stdout.split()
 tags = sorted((t[1:] for t in out if re.fullmatch(r'v' + VER, t)), key=lambda v: [int(x) for x in v.split('.')])
-if tags:
+mine = {v for k, v in found.items() if v}
+pending = (len(mine) == 1 and tags and os.environ.get('RELEASE_PENDING') == '1' and
+           [int(x) for x in next(iter(mine)).split('.')] > [int(x) for x in tags[-1].split('.')])
+if tags and pending:
+    print(f'release: {next(iter(mine))} is not tagged yet: once merged, git tag -a v{next(iter(mine))} on the merged '
+          f'commit and push the tag (newest tag: v{tags[-1]})')
+elif tags:
     found['newest tag'] = tags[-1]
 problems = [f'{where}: not found' for where, v in found.items() if v is None]
 values = {v for v in found.values() if v}
