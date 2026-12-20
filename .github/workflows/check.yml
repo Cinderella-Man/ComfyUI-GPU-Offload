@@ -41,4 +41,7 @@ jobs:
           python3 -I tools/ci/check-links.py . --as Cinderella-Man/ComfyUI-GPU-Offload
           --other Cinderella-Man/vramshare=.vramshare
       - name: one version everywhere
+        # a release's pull request, and main once it is merged, name the version before its tag exists
+        env:
+          RELEASE_PENDING: ${{ (github.event_name == 'pull_request' || github.ref_type == 'branch') && '1' || '' }}
         run: python3 -I tools/ci/check-version.py
