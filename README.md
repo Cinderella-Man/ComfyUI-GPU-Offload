@@ -318,7 +318,9 @@ ComfyUI-GPU-Offload: through VRAMShare: NVIDIA GeForce RTX 3090 (it writes into 
 With two NVIDIA cards both hold what does not fit, each timed on its own (one log line each); a card that copies
 into the Radeon much slower than system RAM (one behind the chipset) holds nothing unless the model file is on a hard
 disk. `VRAMSHARE_PARK_NVIDIA=1` uses only the second one. Each NVIDIA card takes 192 MiB of the
-Radeon's memory for its landing buffer.
+Radeon's memory for its landing buffer. A slow card with no model file on a hard disk in ComfyUI's model folders is let
+go: its landing buffer and its CUDA context go back (with a park library from VRAMShare after 2026-12-19; an older one
+keeps them), and the log says `so it is left out and let go`.
 
 ### ComfyUI on the Radeon with a big model
 
