@@ -420,7 +420,7 @@ class GPUOffload:
         out.sort(key=lambda x: -x[1])
         for d, gbps in out:
             note = ""
-            if self.ram_gbps and gbps < 0.8 * self.ram_gbps:
+            if self._slow_card(d, gbps):
                 # A slow NVIDIA card still holds the copies for model switches (they would be disk reads); a slow
                 # park card only for a model file on a hard disk (_park_fills).
                 note = (" (slower than system RAM: used only for a model file on a hard disk, or with "
@@ -958,8 +958,16 @@ class GPUOffload:
         """A card that copies into the working card well below system RAM's speed (a card behind the chipset next
         to a working card on the CPU's x16 lanes): ComfyUI's own reads of the model file (page cache, NVMe) are
         (even a disk held to 500 MB/s) faster than it for the weights RAM cannot hold: 17-34 % slower per image with an RX 6800 XT behind a B550
-        chipset (3.2 GB/s) and an RTX 3090 on x16 (RAM 24.9 GB/s)."""
-        return bool(self.ram_gbps) and gbps < 0.8 * self.ram_gbps
+        chipset (3.2 GB/s) and an RTX 3090 on x16 (RAM 24.9 GB/s). That card's copy holds ComfyUI's thread. On ROCm an
+        NVIDIA card's copies into the working card run beside ComfyUI, and with a model bigger than RAM what it holds
+        would otherwise be read from the disk, so there it is slow only below a fifth of system RAM's speed: MiniMax
+        H3 int8 at 16 GB of RAM on an RX 6800 XT (RAM 13.5 GB/s), an RTX 3090 behind the chipset (6.6 GB/s) took 61-62
+        s per image holding against 104-106 left out, at 3.3 GB/s 67-68 s, at 1.7 GB/s 93-166 s."""
+        if not self.ram_gbps:
+            return False
+        if self.reverse and _is_park(d):
+            return gbps < 0.2 * self.ram_gbps
+        return gbps < 0.8 * self.ram_gbps
 
     def pin_memory(self, module, subset="weights", size=None):
         if subset not in self.subsets:
