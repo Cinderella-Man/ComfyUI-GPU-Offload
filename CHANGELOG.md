@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.3 (2026-12-20)
 
 - **With ComfyUI on a Radeon, an NVIDIA card behind the chipset holds again.** 0.4.2 left out every NVIDIA card that
   copies into the Radeon below 0.8 times system RAM's speed, a rule measured the other way round (a slow Radeon's copy
@@ -14,7 +14,7 @@
   still held its CUDA context and 192 MiB of the Radeon's memory: MiniMax H3 at 16 GB of RAM took 106.1-107.3 s per
   image against 103.4-104.8 with ComfyUI alone, and read 166-167 GB from the disk per image against 162. When neither
   the model being loaded nor any file in ComfyUI's model folders is on a hard disk, the package now lets such a card go
-  (VRAMShare's park library after 2026-12-19; an older one keeps it): 104.8-105.8 s, 164-165 GB
+  (VRAMShare's park library from its release v2026.12.20; an older one keeps it): 104.8-105.8 s, 164-165 GB
   ([results](docs/results.md#how-little-power-the-holding-card-needs)).
 - **The timing buffers go back** once the cards are timed: PyTorch kept the RAM test's 64 MiB of pinned RAM (and the
   freed video memory) cached for the life of the process (no change measurable in the run above).
