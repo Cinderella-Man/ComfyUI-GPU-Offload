@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-gpu-offload"
 description = "ComfyUI keeps the part of a model that does not fit your card in your other cards' memory instead of system RAM. No nodes, no workflow changes."
-version = "0.4.2"
+version = "0.4.3"
 license = { file = "LICENSE" }
 dependencies = []
 

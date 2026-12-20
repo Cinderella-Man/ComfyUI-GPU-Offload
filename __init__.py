@@ -43,7 +43,7 @@ import weakref
 
 import torch
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 log = logging.getLogger("ComfyUI-GPU-Offload")
 
