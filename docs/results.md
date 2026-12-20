@@ -259,20 +259,21 @@ file): 104.37 s against 104.51 there.
 
 The cause (2026-12-20): set up when ComfyUI starts, a card left out kept its CUDA context in ComfyUI's process (329 MiB
 of RAM, which at 16 GB the page cache then lacks) and its 192 MiB landing buffer in the Radeon. The package now lets
-such a card go when no model file in ComfyUI's model folders is on a hard disk (VRAMShare's park library after
-2026-12-19). The same settings again (memory at 405 MHz), 4 images each, one night:
+such a card go when neither the model being loaded nor any file in ComfyUI's model folders is on a hard disk
+(VRAMShare's park library after 2026-12-19). The same settings again (memory at 405 MHz), 4 images a row, the rows
+taken in turn (left out, let go, alone, left out, let go):
 
 | | Images 2-4 | Read from the disk per image |
 |---|---|---|
-| 0.4.2, the card left out (two rows) | 107.27, 106.93, 274.77; 107.28, 106.56, 106.56 | 166.8-167.0 GB |
-| **The card let go** | **190.45, 104.97, 105.10** | **164.8-165.0 GB** |
-| The package on, no NVIDIA card set up | 116.29, 166.66, 188.17 | 162.9-163.2 GB |
-| ComfyUI alone | 188.20, 102.99, 103.26 | 161.0-161.5 GB |
+| 0.4.2, the card left out (two rows) | 107.28, 106.38, 190.71; 107.32, 106.98, 106.06 | 165.9-167.0 GB |
+| **The card let go** (two rows) | **105.83, 104.92, 105.06; 190.02, 105.43, 104.77** | **164.0-165.1 GB** |
+| ComfyUI alone | 104.77, 188.11, 103.43 | 162.1-162.5 GB |
 
-Let go, the card costs half as much: 105.0-105.1 s per image against 106.6-107.3, and 2 GB less read from the disk.
-The rest is the CUDA driver, which stays in the process once started (124 MiB of RAM after the card is let go), and
-the package itself (162.9 GB read with no NVIDIA card set up). The image of about 190 s came in four rows of five,
-ComfyUI alone among them: it is not the package's.
+Let go, the card costs well under half as much: 104.8-105.8 s per image against 106.1-107.3 (ComfyUI alone
+103.4-104.8), and about 2.5 GB less read from the disk. The rest is the CUDA driver, which stays in the process once
+started (124 MiB of RAM after the card is let go). The image of about 190 s came in every kind of row, ComfyUI alone
+too: it is not the package's. Rows taken hours apart drifted by about 1.5 s and 1.5 GB that night, so only rows taken in
+turn are compared here.
 
 ## Three cards: the Radeon and a chipset RTX 3090 beside the working 3090
 
