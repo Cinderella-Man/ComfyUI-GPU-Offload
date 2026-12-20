@@ -153,7 +153,10 @@ def _model_file_on_hard_disk():
         return True
     seen = set()
     for entry in folders:
-        for base in (entry[0] if isinstance(entry, (tuple, list)) and entry else ()):
+        bases = entry[0] if isinstance(entry, (tuple, list)) and entry else None
+        if not isinstance(bases, (tuple, list)) or not all(isinstance(b, str) for b in bases):
+            return True                       # a shape this does not know: the card stays
+        for base in bases:
             for root, dirs, files in os.walk(base, followlinks=True):
                 real = os.path.realpath(root)
                 if real in seen:              # a folder reached twice (shared paths, links): once is enough
@@ -302,6 +305,7 @@ class GPUOffload:
         self.requested = _env_list("GPU_OFFLOAD_DEVICES")
         self.lock = threading.RLock()
         self.devices = None          # decided the first time a model does not fit: [(torch.device, GB/s)], fastest first
+        self.deciding = None         # the module whose pin decides them (its model file counts for _setup_parks)
         self.ram_gbps = None
         self.entries = []            # [weakref(module), subset, nbytes, device]: buffers on other cards, oldest first
         self.kept = {}               # str(device) -> bytes of those buffers
@@ -459,6 +463,7 @@ class GPUOffload:
                 log.warning("ComfyUI-GPU-Offload: the AMD card is not used (%s)", e)
                 return []
         out = []
+        hard_disk = None             # a model file on a hard disk: the one being loaded, or one in ComfyUI's model folders
         for c in cards:
             gbps = self._setup_park(c, work)
             if gbps is None:
@@ -468,9 +473,15 @@ class GPUOffload:
             # GPU_OFFLOAD_RAM_FIRST=0). With no such file it would hold nothing, yet its park library keeps a CUDA
             # context in ComfyUI's process and, on ROCm, landing buffers in the working card's memory: an RTX 3090 left
             # out this way beside an RX 6800 XT cost 3-4 % per image and 6 GB more read from the disk (16 GB of RAM).
-            if self._slow_card(c, gbps) and self.ram_first is not False and not _model_file_on_hard_disk() \
-                    and self._let_go(c, gbps):
-                continue
+            # A model loaded later from a hard disk outside those folders finds the card gone (GPU_OFFLOAD_RAM_FIRST=0
+            # keeps it).
+            if self._slow_card(c, gbps) and self.ram_first is not False:
+                if hard_disk is None:
+                    m = self.deciding
+                    hard_disk = (m is not None and (self._disk_for(m)[1] or "").endswith(HARD_DISK)) or \
+                        _model_file_on_hard_disk()
+                if not hard_disk and self._let_go(c, gbps):
+                    continue
             c.gbps = gbps
             self.parks.append(c)
             out.append((c, gbps))
@@ -914,6 +925,7 @@ class GPUOffload:
             return self.ram_first
         with self.lock, self.pause():
             if self.devices is None:
+                self.deciding = module
                 self.devices = self._decide_devices()
         # The cards that would take pins: a card much slower than RAM takes none (it may hold refills), so a Radeon
         # with a chipset NVIDIA card beside it is still "the AMD card alone" here.
@@ -971,6 +983,7 @@ class GPUOffload:
             return None
         with self.lock, self.pause():
             if self.devices is None:
+                self.deciding = module
                 self.devices = self._decide_devices()
             if not self.devices:
                 return self.orig_pin_memory(module, subset=subset, size=size)
