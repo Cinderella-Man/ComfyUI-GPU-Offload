@@ -253,9 +253,26 @@ link to 2.0 or 1.0 and hands data over slower than RAM (3.3 and 1.7 GB/s, agains
 out. Left out, it still cost a little: 106.3-106.5 s per image against 103.2-103.3 with ComfyUI alone (3 % slower,
 167.6 GB read from the disk per image against 161.8), and in both rows the second image took 192 s; in the 405 MHz
 row its first steps took 26-41 s each, against 9 s, nearly all of it in ComfyUI's reads from the model file (a stack
-sampler, ten times a second). The cause is not found yet. The card draws 21 W idle, and 36-39 W at those clocks with
-the package holding nothing on it. ComfyUI alone ran as in the table above (the open-file limit raised in the shell,
-the int8 check as a separate file): 104.37 s against 104.51 there.
+sampler, ten times a second). The card draws 21 W idle, and 36-39 W at those clocks with the package holding nothing
+on it. ComfyUI alone ran as in the table above (the open-file limit raised in the shell, the int8 check as a separate
+file): 104.37 s against 104.51 there.
+
+The cause (2026-12-20): set up when ComfyUI starts, a card left out kept its CUDA context in ComfyUI's process (329 MiB
+of RAM, which at 16 GB the page cache then lacks) and its 192 MiB landing buffer in the Radeon. The package now lets
+such a card go when no model file in ComfyUI's model folders is on a hard disk (VRAMShare's park library after
+2026-12-19). The same settings again (memory at 405 MHz), 4 images each, one night:
+
+| | Images 2-4 | Read from the disk per image |
+|---|---|---|
+| 0.4.2, the card left out (two rows) | 107.27, 106.93, 274.77; 107.28, 106.56, 106.56 | 166.8-167.0 GB |
+| **The card let go** | **190.45, 104.97, 105.10** | **164.8-165.0 GB** |
+| The package on, no NVIDIA card set up | 116.29, 166.66, 188.17 | 162.9-163.2 GB |
+| ComfyUI alone | 188.20, 102.99, 103.26 | 161.0-161.5 GB |
+
+Let go, the card costs half as much: 105.0-105.1 s per image against 106.6-107.3, and 2 GB less read from the disk.
+The rest is the CUDA driver, which stays in the process once started (124 MiB of RAM after the card is let go), and
+the package itself (162.9 GB read with no NVIDIA card set up). The image of about 190 s came in four rows of five,
+ComfyUI alone among them: it is not the package's.
 
 ## Three cards: the Radeon and a chipset RTX 3090 beside the working 3090
 

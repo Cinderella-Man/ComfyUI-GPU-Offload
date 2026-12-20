@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A card left out is let go.** On ROCm the package sets up every NVIDIA card when ComfyUI starts and leaves out one
+  much slower than system RAM (an RTX 3090 at PCIe 1.0 speed beside an RX 6800 XT: 1.7 GB/s against 13.7). The card
+  still held its CUDA context and 192 MiB of the Radeon's memory: MiniMax H3 at 16 GB of RAM took 106.6-107.3 s per
+  image against 103.0-103.3 with ComfyUI alone, and read 167 GB from the disk per image against 161. With no model
+  file on a hard disk in ComfyUI's model folders the package now lets such a card go (VRAMShare's park library after
+  2026-12-19; an older one keeps it): 105.0-105.1 s, 164.8 GB ([results](docs/results.md#how-little-power-the-holding-card-needs)).
+
 ## 0.4.2 (2026-12-18)
 
 - **A card slower than the disk is left out.** With an RTX 3060 12 GB working and an RTX 3090 behind the chipset

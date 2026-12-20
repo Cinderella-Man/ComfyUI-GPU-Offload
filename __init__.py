@@ -142,6 +142,30 @@ def _weight_file(module):
     return None
 
 
+def _model_file_on_hard_disk():
+    """True when a file in one of ComfyUI's model folders is on a hard disk, or when that cannot be told: a card that
+    copies much slower than system RAM is used only for those."""
+    try:
+        import folder_paths
+        folders = [v for k, v in folder_paths.folder_names_and_paths.items() if k not in ("custom_nodes", "configs")]
+        exts = tuple(getattr(folder_paths, "supported_pt_extensions", None) or ()) + (".gguf",)
+    except Exception:
+        return True
+    seen = set()
+    for entry in folders:
+        for base in (entry[0] if isinstance(entry, (tuple, list)) and entry else ()):
+            for root, dirs, files in os.walk(base, followlinks=True):
+                real = os.path.realpath(root)
+                if real in seen:              # a folder reached twice (shared paths, links): once is enough
+                    dirs[:] = []
+                    continue
+                seen.add(real)
+                for f in files:
+                    if f.lower().endswith(exts) and (_slow_disk(os.path.join(root, f)) or "").endswith(HARD_DISK):
+                        return True
+    return False
+
+
 def _slow_disk(path):
     """The name of the disk a file is on when it is a SATA, SAS or USB disk or a hard disk (at most about 0.5 GB/s),
     else None: NVMe, and anything not recognised (device mapper and RAID are followed to their disks)."""
@@ -430,11 +454,41 @@ class GPUOffload:
         out = []
         for c in cards:
             gbps = self._setup_park(c, work)
-            if gbps is not None:
-                c.gbps = gbps
-                self.parks.append(c)
-                out.append((c, gbps))
+            if gbps is None:
+                self._let_go(c, None)
+                continue
+            # A card much slower than system RAM holds weights only for a model file on a hard disk (or with
+            # GPU_OFFLOAD_RAM_FIRST=0). With no such file it would hold nothing, yet its park library keeps a CUDA
+            # context in ComfyUI's process and, on ROCm, landing buffers in the working card's memory: an RTX 3090 left
+            # out this way beside an RX 6800 XT cost 3-4 % per image and 6 GB more read from the disk (16 GB of RAM).
+            if self._slow_card(c, gbps) and self.ram_first is not False and not _model_file_on_hard_disk() \
+                    and self._let_go(c, gbps):
+                continue
+            c.gbps = gbps
+            self.parks.append(c)
+            out.append((c, gbps))
         return out
+
+    def _let_go(self, c, gbps):
+        """Closes a park card this package will not use (gbps: its speed when it is slower than system RAM, None
+        when it is not used at all). True when it was let go; a park library without close() keeps it."""
+        close = getattr(c.park, "close", None)
+        if close is None:
+            return False
+        try:
+            if not close():
+                return False
+        except Exception as e:
+            log.info("ComfyUI-GPU-Offload: %s could not be let go (%s)", c.park.card, e)
+            return False
+        if self.reverse:
+            self.early_parks = [p for p in self.early_parks if p is not c.park]
+        if gbps is not None:
+            log.info("ComfyUI-GPU-Offload: through VRAMShare: %s -> %s at %.1f GB/s, system RAM %.1f GB/s: slower "
+                     "than system RAM and no model file on a hard disk, so it is left out and let go (its CUDA "
+                     "context%s; GPU_OFFLOAD_RAM_FIRST=0 keeps it)", c.park.card, self.work, gbps, self.ram_gbps or 0,
+                     " and its landing buffers in the working card" if self.reverse else "")
+        return True
 
     def _setup_park(self, c, work):
         """Sets one park card up and times it into the working card; its GB/s, or None when it is not used."""
